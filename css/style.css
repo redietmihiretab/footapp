@@ -700,6 +700,23 @@ body {
     height: 100vh;
     background: #000000;
     z-index: 2000;
+    cursor: default;
+}
+
+/* Completely clean screen when idle (no cursor, no controls, clean video) */
+#player-container.idle,
+#player-container.idle * {
+    cursor: none !important;
+}
+
+#player-container.idle #player-osd {
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+
+#player-container.idle #player-volume-hud {
+    opacity: 0 !important;
+    pointer-events: none !important;
 }
 
 #tv-video-element {

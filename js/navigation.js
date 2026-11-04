@@ -173,6 +173,11 @@ const SpatialNav = (function () {
     function handleKeyDown(e) {
         const keyCode = e.keyCode || e.which;
 
+        // Wake up player controls and reset clean screen timer on any key press
+        if (typeof VideoPlayer !== "undefined" && VideoPlayer.isPlaybackActive()) {
+            VideoPlayer.showOSD();
+        }
+
         // 1. Back Key Handler
         if (keyCode === KEYS.BACK_TIZEN || keyCode === KEYS.BACK_WEB || keyCode === KEYS.BACKSPACE) {
             e.preventDefault();

@@ -63,8 +63,14 @@ const VideoPlayer = (function () {
         // Hook into TV media keys
         window.onTVMediaKey = handleMediaKey;
 
-        // Auto hide OSD on mouse move or key activity
+        // Activity listeners to show OSD & reset idle cleanliness timer
         playerContainer.addEventListener("mousemove", showOSD);
+        playerContainer.addEventListener("mousedown", showOSD);
+        playerContainer.addEventListener("touchstart", showOSD, { passive: true });
+        playerContainer.addEventListener("click", showOSD);
+        if (videoEl) {
+            videoEl.addEventListener("dblclick", toggleFullscreen);
+        }
 
         // Bind OSD buttons
         document.getElementById("player-btn-back")?.addEventListener("click", stop);
@@ -550,6 +556,10 @@ const VideoPlayer = (function () {
             clearInterval(timelineTimer);
             timelineTimer = null;
         }
+        if (osdTimer) {
+            clearTimeout(osdTimer);
+            osdTimer = null;
+        }
         resetTimelineUI();
 
         if (isTizen) {
@@ -565,7 +575,10 @@ const VideoPlayer = (function () {
             videoEl.load();
         }
 
-        playerContainer.style.display = "none";
+        if (playerContainer) {
+            playerContainer.classList.remove("idle");
+            playerContainer.style.display = "none";
+        }
         hideLoading();
         hideError();
     }
@@ -767,26 +780,28 @@ const VideoPlayer = (function () {
     }
 
     /**
-     * OSD Management
+     * OSD & Fullscreen Screen Cleanliness (Auto-hide cursor & UI when idle)
      */
     function showOSD() {
+        if (!playerContainer) return;
+        playerContainer.classList.remove("idle");
+
         const osd = document.getElementById("player-osd");
-        if (!osd) return;
-        osd.classList.add("visible");
+        if (osd) osd.classList.add("visible");
 
         clearTimeout(osdTimer);
         osdTimer = setTimeout(() => {
-            if (isPlaying && !document.getElementById("player-error")?.classList.contains("visible")) {
-                const stripContainer = document.getElementById("player-channels-strip-container");
-                const isHovered = (osd && osd.matches(":hover")) || (stripContainer && stripContainer.matches(":hover"));
-                const isFocused = osd && osd.contains(document.activeElement);
-                if (!isHovered && !isFocused) {
-                    osd.classList.remove("visible");
-                } else {
-                    showOSD(); // Extend timer while user is browsing channels
+            const errorVisible = document.getElementById("player-error")?.classList.contains("visible");
+            const modalOpen = SpatialNav?.isModalOpen && SpatialNav.isModalOpen();
+            if (isPlaying && !errorVisible && !modalOpen) {
+                // If cursor is not moving, make screen 100% clean (hide cursor and controls)
+                playerContainer.classList.add("idle");
+                if (osd) osd.classList.remove("visible");
+                if (document.activeElement && playerContainer.contains(document.activeElement)) {
+                    document.activeElement.blur();
                 }
             }
-        }, 5000);
+        }, 2500);
     }
 
     function showLoading(msg) {
