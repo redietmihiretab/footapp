@@ -701,22 +701,40 @@ body {
     background: #000000;
     z-index: 2000;
     cursor: default;
+    overflow: hidden;
 }
 
-/* Completely clean screen when idle (no cursor, no controls, clean video) */
+/* Completely clean screen when idle on PC & Smart TV (no cursor, no controls, clean video) */
+body.player-idle,
+body.player-idle *,
 #player-container.idle,
 #player-container.idle * {
     cursor: none !important;
+    outline: none !important;
+    user-select: none !important;
+    -webkit-user-select: none !important;
+    -webkit-tap-highlight-color: transparent !important;
 }
 
 #player-container.idle #player-osd {
     opacity: 0 !important;
     pointer-events: none !important;
+    visibility: hidden !important;
 }
 
 #player-container.idle #player-volume-hud {
     opacity: 0 !important;
     pointer-events: none !important;
+    visibility: hidden !important;
+}
+
+#player-container.idle .focusable.focused,
+#player-container.idle .focusable:focus {
+    outline: none !important;
+    box-shadow: none !important;
+    border-color: transparent !important;
+    filter: none !important;
+    transform: none !important;
 }
 
 #tv-video-element {

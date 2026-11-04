@@ -46,6 +46,8 @@ const SpatialNav = (function () {
                 "VolumeUp",
                 "VolumeDown",
                 "VolumeMute",
+                "ChannelUp",
+                "ChannelDown",
                 "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"
             ];
             keysToRegister.forEach(keyName => {
@@ -175,7 +177,23 @@ const SpatialNav = (function () {
 
         // Wake up player controls and reset clean screen timer on any key press
         if (typeof VideoPlayer !== "undefined" && VideoPlayer.isPlaybackActive()) {
+            const wasIdle = VideoPlayer.isIdle && VideoPlayer.isIdle();
             VideoPlayer.showOSD();
+
+            // If the TV screen was completely clean / idle, first ENTER press wakes up the screen
+            // so the user can see what's playing and browse channels rather than triggering a hidden click
+            if (wasIdle && keyCode === KEYS.ENTER) {
+                e.preventDefault();
+                e.stopPropagation();
+                const activeCard = document.querySelector("#player-channels-strip .player-ch-card.active");
+                const playBtn = document.getElementById("player-btn-play");
+                if (activeCard) {
+                    setFocus(activeCard);
+                } else if (playBtn) {
+                    setFocus(playBtn);
+                }
+                return;
+            }
         }
 
         // 1. Back Key Handler

@@ -32,6 +32,7 @@ const VideoPlayer = (function () {
     let playlistSelectCallback = null;
     let channelStripEl = null;
     let channelCountEl = null;
+    let isIdleState = false;
 
     /**
      * Check if running on Samsung Tizen TV
@@ -172,6 +173,13 @@ const VideoPlayer = (function () {
         if (timelineTimer) clearInterval(timelineTimer);
         if (isTizen) {
             timelineTimer = setInterval(updateTimeline, 500);
+        }
+
+        // Keep Samsung TV screen awake (turn off TV screensaver during playback)
+        if (typeof webapis !== "undefined" && webapis.appcommon && webapis.appcommon.setScreenSaver) {
+            try {
+                webapis.appcommon.setScreenSaver(webapis.appcommon.AppCommonScreenSaverState.SCREEN_SAVER_OFF);
+            } catch (e) {}
         }
 
         // Detect MPEG-DASH (.mpd or type === "1" or ClearKey DRM api present)
@@ -575,12 +583,21 @@ const VideoPlayer = (function () {
             videoEl.load();
         }
 
+        isIdleState = false;
         if (playerContainer) {
             playerContainer.classList.remove("idle");
             playerContainer.style.display = "none";
         }
+        document.body.classList.remove("player-idle");
         hideLoading();
         hideError();
+
+        // Restore Samsung TV screen saver
+        if (typeof webapis !== "undefined" && webapis.appcommon && webapis.appcommon.setScreenSaver) {
+            try {
+                webapis.appcommon.setScreenSaver(webapis.appcommon.AppCommonScreenSaverState.SCREEN_SAVER_ON);
+            } catch (e) {}
+        }
     }
 
     /**
@@ -784,7 +801,9 @@ const VideoPlayer = (function () {
      */
     function showOSD() {
         if (!playerContainer) return;
+        isIdleState = false;
         playerContainer.classList.remove("idle");
+        document.body.classList.remove("player-idle");
 
         const osd = document.getElementById("player-osd");
         if (osd) osd.classList.add("visible");
@@ -794,8 +813,10 @@ const VideoPlayer = (function () {
             const errorVisible = document.getElementById("player-error")?.classList.contains("visible");
             const modalOpen = SpatialNav?.isModalOpen && SpatialNav.isModalOpen();
             if (isPlaying && !errorVisible && !modalOpen) {
-                // If cursor is not moving, make screen 100% clean (hide cursor and controls)
+                // If cursor is not moving or TV remote is idle, make screen 100% clean
+                isIdleState = true;
                 playerContainer.classList.add("idle");
+                document.body.classList.add("player-idle");
                 if (osd) osd.classList.remove("visible");
                 if (document.activeElement && playerContainer.contains(document.activeElement)) {
                     document.activeElement.blur();
@@ -1015,6 +1036,7 @@ const VideoPlayer = (function () {
         nextChannel,
         previousChannel,
         getPlaylist: () => playlistChannels,
+        isIdle: () => isIdleState,
         isPlaybackActive: () => isPlaying
     };
 })();
