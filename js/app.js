@@ -63,10 +63,36 @@ document.addEventListener("DOMContentLoaded", async function () {
     try {
         await loadAppConfig();
         await loadFootballEvents();
+        prefetchSportsChannels();
     } catch (e) {
         console.error("Initial load error:", e);
     }
 });
+
+let cachedSportsChannels = [];
+
+async function prefetchSportsChannels() {
+    try {
+        const categories = await PlayfyAPI.fetchCategories();
+        const sportsCat = categories.find(c => (c.title || "").toLowerCase() === "sports") || categories[0];
+        if (sportsCat) {
+            const channels = await PlayfyAPI.fetchCategoryChannels(sportsCat);
+            if (channels && channels.length > 0) {
+                cachedSportsChannels = channels.filter(ch => {
+                    const t = (ch.title || "").toLowerCase();
+                    return !t.includes("boxing") && !t.includes("cricket") && !t.includes("wwe");
+                });
+                if (VideoPlayer.getPlaylist && VideoPlayer.getPlaylist().length === 0) {
+                    VideoPlayer.setPlaylist(cachedSportsChannels, 0, (targetCh) => {
+                        playPlaylistItem(targetCh, cachedSportsChannels, cachedSportsChannels.indexOf(targetCh));
+                    });
+                }
+            }
+        }
+    } catch (e) {
+        console.warn("Could not prefetch sports channels:", e);
+    }
+}
 
 /**
  * Clock in Header
@@ -293,7 +319,8 @@ function renderEventsGrid(events, filterType) {
         card.addEventListener("click", () => {
             document.querySelectorAll(".grid-card").forEach(c => c.classList.remove("last-selected"));
             card.classList.add("last-selected");
-            openStreamModal(ev.id, ev.title, ev.formats);
+            const evIdx = events.indexOf(ev);
+            openStreamModal(ev.id, ev.title, ev.formats, events, evIdx);
         });
 
         grid.appendChild(card);
@@ -366,7 +393,7 @@ async function openCategoryChannels(category) {
             })
             : channels;
 
-        filteredChannels.forEach(ch => {
+        filteredChannels.forEach((ch, idx) => {
             const card = document.createElement("div");
             card.className = "grid-card channel-card focusable";
             card.setAttribute("tabindex", "0");
@@ -378,6 +405,9 @@ async function openCategoryChannels(category) {
 
             card.addEventListener("click", () => {
                 if (ch.link) {
+                    VideoPlayer.setPlaylist(filteredChannels, idx, (targetCh) => {
+                        playPlaylistItem(targetCh, filteredChannels, filteredChannels.indexOf(targetCh));
+                    });
                     VideoPlayer.playStream({
                         link: ch.link,
                         title: ch.title,
@@ -386,7 +416,7 @@ async function openCategoryChannels(category) {
                         type: ch.type || "0"
                     });
                 } else {
-                    openStreamModal(ch.id, ch.title, ch.formats);
+                    openStreamModal(ch.id, ch.title, ch.formats, filteredChannels, idx);
                 }
             });
 
@@ -422,7 +452,7 @@ async function loadHighlights() {
             return;
         }
 
-        footballHighlights.forEach(h => {
+        footballHighlights.forEach((h, idx) => {
             const card = document.createElement("div");
             card.className = "grid-card highlight-card focusable";
             card.setAttribute("tabindex", "0");
@@ -437,7 +467,7 @@ async function loadHighlights() {
             `;
 
             card.addEventListener("click", () => {
-                openStreamModal(h.id, h.title, h.formats);
+                openStreamModal(h.id, h.title, h.formats, footballHighlights, idx);
             });
 
             grid.appendChild(card);
@@ -448,9 +478,46 @@ async function loadHighlights() {
 }
 
 /**
+ * Helper: Play an item from the horizontal playlist strip
+ */
+async function playPlaylistItem(item, playlist, index) {
+    if (!item) return;
+    if (item.link) {
+        VideoPlayer.playStream({
+            link: item.link,
+            title: item.title,
+            channelTitle: item.channelTitle || item.category || "Live Stream",
+            api: item.api || "",
+            type: item.type || "0"
+        });
+        return;
+    }
+    const itemId = item.id;
+    if (!itemId) return;
+    try {
+        const streams = await PlayfyAPI.fetchChannelStreams(itemId);
+        if (streams && streams.length > 0) {
+            const firstStream = streams[0];
+            const title = firstStream.title || item.title;
+            VideoPlayer.playStream({
+                link: firstStream.link,
+                title: title,
+                channelTitle: item.title,
+                api: firstStream.api || "",
+                type: firstStream.type || "0",
+                streams: streams,
+                currentIndex: 0
+            });
+        }
+    } catch (err) {
+        console.warn("Error playing playlist item:", item.title, err);
+    }
+}
+
+/**
  * 5. Stream Selection Modal
  */
-async function openStreamModal(channelId, channelTitle, fallbackFormats) {
+async function openStreamModal(channelId, channelTitle, fallbackFormats, parentPlaylist = null, parentIndex = 0) {
     const modal = document.getElementById("stream-modal");
     const titleEl = document.getElementById("modal-stream-title");
     const listEl = document.getElementById("modal-stream-list");
@@ -515,6 +582,11 @@ async function openStreamModal(channelId, channelTitle, fallbackFormats) {
 
             item.addEventListener("click", () => {
                 SpatialNav.closeModal();
+                if (parentPlaylist && parentPlaylist.length > 0) {
+                    VideoPlayer.setPlaylist(parentPlaylist, parentIndex, async (targetItem, targetIdx) => {
+                        await playPlaylistItem(targetItem, parentPlaylist, targetIdx);
+                    });
+                }
                 VideoPlayer.playStream({
                     link: s.link,
                     title: serverLabel,
@@ -583,7 +655,7 @@ function renderIPTVChannels(channels) {
     const listEl = document.getElementById("iptv-playlist-channels");
     listEl.innerHTML = "";
 
-    channels.forEach(ch => {
+    channels.forEach((ch, idx) => {
         const card = document.createElement("div");
         card.className = "grid-card channel-card focusable";
         card.setAttribute("tabindex", "0");
@@ -594,6 +666,15 @@ function renderIPTVChannels(channels) {
         `;
 
         card.addEventListener("click", () => {
+            VideoPlayer.setPlaylist(channels, idx, (targetCh) => {
+                VideoPlayer.playStream({
+                    link: targetCh.link,
+                    title: targetCh.title,
+                    channelTitle: targetCh.group || "IPTV",
+                    api: targetCh.api || "",
+                    type: targetCh.type || "0"
+                });
+            });
             VideoPlayer.playStream({
                 link: ch.link,
                 title: ch.title,

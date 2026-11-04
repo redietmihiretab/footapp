@@ -5,7 +5,7 @@
     <meta name="referrer" content="no-referrer">
     <meta name="viewport" content="width=1920, height=1080, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>PLAYFy TV</title>
-    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/style.css?v=6">
     
     <!-- Bundled Libraries -->
     <script src="js/crypto-js.min.js"></script>
@@ -13,11 +13,11 @@
     <script src="js/shaka-player.compiled.js"></script>
 
     <!-- Application Architecture Modules -->
-    <script src="js/crypto.js?v=5"></script>
-    <script src="js/api.js?v=5"></script>
-    <script src="js/navigation.js?v=5"></script>
-    <script src="js/player.js?v=5"></script>
-    <script src="js/app.js?v=5"></script>
+    <script src="js/crypto.js?v=6"></script>
+    <script src="js/api.js?v=6"></script>
+    <script src="js/navigation.js?v=6"></script>
+    <script src="js/player.js?v=6"></script>
+    <script src="js/app.js?v=6"></script>
 </head>
 <body>
 
@@ -156,13 +156,29 @@
 
         <!-- On-Screen Display (OSD) -->
         <div id="player-osd">
-            <div class="player-top-bar">
-                <div class="player-title-info">
-                    <span id="player-title">Live Channel</span>
-                    <span id="player-subtitle">PLAYFy TV HD</span>
+            <div class="player-top-section">
+                <div class="player-top-bar">
+                    <div class="player-title-info">
+                        <span id="player-title">Live Channel</span>
+                        <span id="player-subtitle">PLAYFy TV HD</span>
+                    </div>
+                    <div class="player-badges">
+                        <span class="card-badge badge-live">LIVE TV</span>
+                        <span class="card-badge badge-ch-count" id="player-channel-count" style="display:none;">0 CHANNELS</span>
+                    </div>
                 </div>
-                <div class="player-badges">
-                    <span class="card-badge badge-live">LIVE TV</span>
+
+                <!-- Top Horizontal Channel Carousel Bar -->
+                <div class="player-channels-strip-container" id="player-channels-strip-container">
+                    <button class="player-strip-nav-btn focusable" id="player-strip-btn-prev" title="Scroll Left" aria-label="Previous Channels" tabindex="0">
+                        <svg viewBox="0 0 24 24"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
+                    </button>
+                    <div class="player-channels-strip" id="player-channels-strip" role="listbox" aria-label="Channels">
+                        <!-- Horizontal Channel Cards -->
+                    </div>
+                    <button class="player-strip-nav-btn focusable" id="player-strip-btn-next" title="Scroll Right" aria-label="Next Channels" tabindex="0">
+                        <svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>
+                    </button>
                 </div>
             </div>
 

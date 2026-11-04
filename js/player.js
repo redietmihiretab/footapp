@@ -27,6 +27,11 @@ const VideoPlayer = (function () {
     let originalTargetUrl = "";
     let currentHeaders = {};
     let shakaInstance = null;
+    let playlistChannels = [];
+    let currentPlaylistIndex = -1;
+    let playlistSelectCallback = null;
+    let channelStripEl = null;
+    let channelCountEl = null;
 
     /**
      * Check if running on Samsung Tizen TV
@@ -68,6 +73,29 @@ const VideoPlayer = (function () {
         document.getElementById("player-btn-vol-up")?.addEventListener("click", () => adjustVolume(0.1));
         document.getElementById("player-btn-fullscreen")?.addEventListener("click", toggleFullscreen);
 
+        // Top Horizontal Channel Carousel elements & listeners
+        channelStripEl = document.getElementById("player-channels-strip");
+        channelCountEl = document.getElementById("player-channel-count");
+
+        document.getElementById("player-strip-btn-prev")?.addEventListener("click", () => {
+            if (channelStripEl) channelStripEl.scrollBy({ left: -320, behavior: "smooth" });
+            showOSD();
+        });
+        document.getElementById("player-strip-btn-next")?.addEventListener("click", () => {
+            if (channelStripEl) channelStripEl.scrollBy({ left: 320, behavior: "smooth" });
+            showOSD();
+        });
+
+        if (channelStripEl) {
+            channelStripEl.addEventListener("wheel", (e) => {
+                if (e.deltaY !== 0) {
+                    e.preventDefault();
+                    channelStripEl.scrollLeft += e.deltaY;
+                    showOSD();
+                }
+            }, { passive: false });
+        }
+
         // Timeline elements & click/scrub handler
         timelineTrackEl = document.getElementById("player-timeline-track");
         timelineProgressEl = document.getElementById("player-timeline-progress");
@@ -106,6 +134,23 @@ const VideoPlayer = (function () {
         document.getElementById("player-title").textContent = title;
         document.getElementById("player-subtitle").textContent = subtitle;
         showLoading("Connecting to stream...");
+
+        // Auto highlight current channel in top channel strip if present
+        if (playlistChannels && playlistChannels.length > 0) {
+            const foundIdx = playlistChannels.findIndex(ch => {
+                const chTitle = (ch.title || ch.name || "").toLowerCase();
+                const chSub = (ch.channelTitle || "").toLowerCase();
+                const curT = title.toLowerCase();
+                const curSub = subtitle.toLowerCase();
+                return (chTitle && (chTitle === curT || chTitle === curSub)) ||
+                       (chSub && (chSub === curT || chSub === curSub)) ||
+                       (ch.id && (ch.id === streamInfo.channelId || ch.id === streamInfo.id));
+            });
+            if (foundIdx !== -1) {
+                currentPlaylistIndex = foundIdx;
+                updateChannelStripActive();
+            }
+        }
 
         // Show player container
         playerContainer.style.display = "block";
@@ -731,8 +776,15 @@ const VideoPlayer = (function () {
 
         clearTimeout(osdTimer);
         osdTimer = setTimeout(() => {
-            if (isPlaying && !document.getElementById("player-error").classList.contains("visible")) {
-                osd.classList.remove("visible");
+            if (isPlaying && !document.getElementById("player-error")?.classList.contains("visible")) {
+                const stripContainer = document.getElementById("player-channels-strip-container");
+                const isHovered = (osd && osd.matches(":hover")) || (stripContainer && stripContainer.matches(":hover"));
+                const isFocused = osd && osd.contains(document.activeElement);
+                if (!isHovered && !isFocused) {
+                    osd.classList.remove("visible");
+                } else {
+                    showOSD(); // Extend timer while user is browsing channels
+                }
             }
         }, 5000);
     }
@@ -815,6 +867,125 @@ const VideoPlayer = (function () {
         if (nextBtn) nextBtn.style.display = "none";
     }
 
+    /**
+     * Playlist / Top Horizontal Channel Carousel Management
+     */
+    function setPlaylist(channels, currentIndex = 0, onSelectCallback = null) {
+        playlistChannels = Array.isArray(channels) ? channels : [];
+        currentPlaylistIndex = (currentIndex >= 0 && currentIndex < playlistChannels.length) ? currentIndex : 0;
+        playlistSelectCallback = onSelectCallback;
+        renderChannelStrip();
+    }
+
+    function renderChannelStrip() {
+        if (!channelStripEl) return;
+        channelStripEl.innerHTML = "";
+
+        const stripContainer = document.getElementById("player-channels-strip-container");
+        if (!playlistChannels || playlistChannels.length === 0) {
+            if (channelCountEl) channelCountEl.style.display = "none";
+            if (stripContainer) stripContainer.style.display = "none";
+            return;
+        }
+
+        if (stripContainer) stripContainer.style.display = "flex";
+        if (channelCountEl) {
+            channelCountEl.textContent = `${playlistChannels.length} CHANNELS`;
+            channelCountEl.style.display = "inline-block";
+        }
+
+        playlistChannels.forEach((ch, idx) => {
+            const card = document.createElement("div");
+            const isActive = idx === currentPlaylistIndex;
+            card.className = `player-ch-card focusable ${isActive ? "active" : ""}`;
+            card.setAttribute("tabindex", "0");
+            card.setAttribute("role", "button");
+            card.dataset.index = idx;
+
+            const title = ch.title || ch.name || `Channel ${idx + 1}`;
+            const subtitle = ch.channelTitle || ch.subtitle || (ch.eventInfo?.eventName) || (isActive ? "PLAYING" : "LIVE");
+            const image = ch.image || ch.logo || ch.tvgLogo || ch.eventInfo?.teamAFlag || "icon.png";
+
+            card.innerHTML = `
+                <div class="player-ch-logo-box">
+                    <img class="player-ch-logo" src="${image}" onerror="this.src='icon.png'" alt="${title}">
+                </div>
+                <div class="player-ch-info">
+                    <span class="player-ch-name">${title}</span>
+                    <span class="player-ch-sub">
+                        ${isActive ? '<span class="player-ch-status-dot"></span>PLAYING' : subtitle}
+                    </span>
+                </div>
+            `;
+
+            card.addEventListener("click", () => {
+                selectChannelByIndex(idx);
+            });
+
+            card.addEventListener("focus", () => {
+                card.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+                showOSD();
+            });
+
+            channelStripEl.appendChild(card);
+        });
+
+        // Scroll active item into view
+        setTimeout(() => {
+            updateChannelStripActive();
+        }, 120);
+    }
+
+    function updateChannelStripActive() {
+        if (!channelStripEl) return;
+        const cards = channelStripEl.querySelectorAll(".player-ch-card");
+        cards.forEach((c, i) => {
+            const isAct = i === currentPlaylistIndex;
+            c.classList.toggle("active", isAct);
+            const sub = c.querySelector(".player-ch-sub");
+            if (sub && playlistChannels[i]) {
+                const ch = playlistChannels[i];
+                const originalSub = ch.channelTitle || ch.subtitle || (ch.eventInfo?.eventName) || "LIVE";
+                sub.innerHTML = isAct ? '<span class="player-ch-status-dot"></span>PLAYING' : originalSub;
+            }
+            if (isAct) {
+                c.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+            }
+        });
+    }
+
+    function selectChannelByIndex(idx) {
+        if (!playlistChannels || idx < 0 || idx >= playlistChannels.length) return;
+        currentPlaylistIndex = idx;
+        updateChannelStripActive();
+        showOSD();
+
+        const target = playlistChannels[idx];
+        if (playlistSelectCallback) {
+            playlistSelectCallback(target, idx);
+        } else if (target.link) {
+            playStream({
+                link: target.link,
+                title: target.title || "Live Channel",
+                channelTitle: target.channelTitle || "",
+                api: target.api || "",
+                type: target.type || "0"
+            });
+        }
+    }
+
+    function nextChannel() {
+        if (!playlistChannels || playlistChannels.length === 0) return;
+        const nextIdx = (currentPlaylistIndex + 1) % playlistChannels.length;
+        selectChannelByIndex(nextIdx);
+    }
+
+    function previousChannel() {
+        if (!playlistChannels || playlistChannels.length === 0) return;
+        const prevIdx = (currentPlaylistIndex - 1 + playlistChannels.length) % playlistChannels.length;
+        selectChannelByIndex(prevIdx);
+    }
+
     return {
         init,
         playStream,
@@ -824,6 +995,11 @@ const VideoPlayer = (function () {
         toggleFullscreen,
         seek,
         showOSD,
+        setPlaylist,
+        renderChannelStrip,
+        nextChannel,
+        previousChannel,
+        getPlaylist: () => playlistChannels,
         isPlaybackActive: () => isPlaying
     };
 })();

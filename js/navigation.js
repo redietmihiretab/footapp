@@ -215,7 +215,23 @@ const SpatialNav = (function () {
             }
         }
 
-        // 3. Directional Arrows
+        // 3. Channel Switcher (TV Remote CH_UP/CH_DOWN, PageUp/PageDown, [ and ])
+        if (keyCode === KEYS.CH_UP || keyCode === 33 || e.key === "]") {
+            if (VideoPlayer.isPlaybackActive()) {
+                e.preventDefault();
+                VideoPlayer.nextChannel();
+                return;
+            }
+        }
+        if (keyCode === KEYS.CH_DOWN || keyCode === 34 || e.key === "[") {
+            if (VideoPlayer.isPlaybackActive()) {
+                e.preventDefault();
+                VideoPlayer.previousChannel();
+                return;
+            }
+        }
+
+        // 4. Directional Arrows
         let dir = null;
         if (keyCode === KEYS.UP) dir = "UP";
         else if (keyCode === KEYS.DOWN) dir = "DOWN";
