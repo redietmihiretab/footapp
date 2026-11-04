@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="referrer" content="no-referrer">
+    <meta name="viewport" content="width=1920, height=1080, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>PLAYFy TV</title>
+    <link rel="stylesheet" href="css/style.css">
+    
+    <!-- Bundled Libraries -->
+    <script src="js/crypto-js.min.js"></script>
+    <script src="js/hls.min.js"></script>
+    <script src="js/shaka-player.compiled.js"></script>
+
+    <!-- Application Architecture Modules -->
+    <script src="js/crypto.js?v=5"></script>
+    <script src="js/api.js?v=5"></script>
+    <script src="js/navigation.js?v=5"></script>
+    <script src="js/player.js?v=5"></script>
+    <script src="js/app.js?v=5"></script>
+</head>
+<body>
+
+    <!-- Header & Navigation -->
+    <header id="app-header">
+        <div class="header-left">
+            <img class="header-logo" src="icon.png" alt="PLAYFy TV">
+            <span class="header-title">PLAYFy TV</span>
+        </div>
+        <nav class="header-nav">
+            <button class="nav-tab focusable active" id="tab-btn-live" data-tab="live" tabindex="0">Live Events</button>
+            <button class="nav-tab focusable" id="tab-btn-channels" data-tab="channels" tabindex="0">TV Channels</button>
+            <button class="nav-tab focusable" id="tab-btn-highlights" data-tab="highlights" tabindex="0">Highlights</button>
+            <button class="nav-tab focusable" id="tab-btn-iptv" data-tab="iptv" tabindex="0">Custom IPTV</button>
+            <button class="nav-tab focusable" id="tab-btn-settings" data-tab="settings" tabindex="0">Settings</button>
+        </nav>
+        <div class="header-right">
+            <div id="header-clock">--:--</div>
+        </div>
+    </header>
+
+    <!-- Announcement / Update Notice -->
+    <div id="announcement-banner"></div>
+
+    <!-- Main Viewport -->
+    <main id="app-content">
+
+        <!-- 1. Live Events Tab -->
+        <section class="content-tab active" id="tab-live">
+            <div class="category-pills-bar" id="live-category-pills"></div>
+            <div class="cards-scroll-container">
+                <div class="grid-layout" id="live-events-grid"></div>
+            </div>
+        </section>
+
+        <!-- 2. TV Channels Tab -->
+        <section class="content-tab" id="tab-channels">
+            <!-- Categories View -->
+            <div id="channels-categories-view" class="cards-scroll-container">
+                <div class="grid-layout" id="categories-grid"></div>
+            </div>
+
+            <!-- Channels in Category View -->
+            <div id="category-channels-view" style="display:none;" class="cards-scroll-container">
+                <div class="section-header">
+                    <button class="btn btn-secondary focusable" id="btn-back-categories" onclick="window.onTVBack()" tabindex="0">◀ Categories</button>
+                    <h2 class="section-title" id="category-view-title">Channels</h2>
+                </div>
+                <div class="grid-layout" id="category-channels-grid"></div>
+            </div>
+        </section>
+
+        <!-- 3. Highlights Tab -->
+        <section class="content-tab" id="tab-highlights">
+            <div class="cards-scroll-container">
+                <div class="grid-layout" id="highlights-grid"></div>
+            </div>
+        </section>
+
+        <!-- 4. Custom IPTV Tab -->
+        <section class="content-tab" id="tab-iptv">
+            <div class="cards-scroll-container">
+                <div class="grid-layout" id="iptv-playlist-channels"></div>
+            </div>
+        </section>
+
+        <!-- 5. Settings Tab -->
+        <section class="content-tab" id="tab-settings">
+            <div class="cards-scroll-container">
+                <div class="settings-box">
+                    <h3>Target Device & Platform</h3>
+                    <p>Device: Samsung Smart TV BU8000 50-inch (Model: UA50BU8OOOUSGA)</p>
+                    <p>Platform: Kant-SU2 · Tizen OS Version: 6.5 · Engine: Chromium M94</p>
+                    <p>Theme: Clean Light Theme · High Contrast 1080p</p>
+                </div>
+
+                <div class="settings-box">
+                    <h3>Controls & Shortcuts</h3>
+                    <p>Volume Up / Down: <b>+</b> and <b>-</b> keys (or TV Remote Volume)</p>
+                    <p>Fullscreen: Fullscreen button or Double-click</p>
+                    <p>Navigation: TV D-pad / Arrow Keys · Select: Enter · Back: Return / Escape</p>
+                </div>
+
+                <div class="settings-box">
+                    <h3>Maintenance & Cache</h3>
+                    <button class="btn focusable" id="setting-clear-cache" tabindex="0">Clear App Cache & Data</button>
+                </div>
+            </div>
+        </section>
+
+    </main>
+
+    <!-- Stream Selection Modal Dialog -->
+    <div class="modal-overlay" id="stream-modal">
+        <div class="modal-dialog">
+            <div class="modal-header">
+                <div class="modal-header-info">
+                    <span class="modal-subtitle">CHOOSE STREAM SERVER</span>
+                    <h2 class="modal-title" id="modal-stream-title">Select Stream Server</h2>
+                </div>
+                <button class="modal-close-btn focusable" id="btn-modal-close" onclick="SpatialNav.closeModal()" tabindex="0" title="Close" aria-label="Close modal">
+                    <svg viewBox="0 0 24 24" class="modal-close-svg"><path fill="currentColor" d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+                </button>
+            </div>
+            <div class="modal-list" id="modal-stream-list"></div>
+        </div>
+    </div>
+
+    <!-- Fullscreen Video Player -->
+    <div id="player-container">
+        <video id="tv-video-element" playsinline></video>
+
+        <!-- Volume HUD Pill -->
+        <div id="player-volume-hud">
+            <span class="volume-icon">🔊</span>
+            <div class="volume-bar-bg">
+                <div id="volume-bar-fill"></div>
+            </div>
+            <span id="volume-text">100%</span>
+        </div>
+
+        <!-- Loading Spinner -->
+        <div id="player-spinner">
+            <div class="spinner-icon"></div>
+            <div id="player-status-text">Loading Stream...</div>
+        </div>
+
+        <!-- Error Overlay -->
+        <div id="player-error">
+            <div id="player-error-msg">Stream playback error</div>
+            <div class="player-error-actions" style="display: flex; gap: 12px; align-items: center; justify-content: center; flex-wrap: wrap;">
+                <button class="btn btn-primary focusable" id="player-btn-next" style="display: none;" tabindex="0">Try Next Server</button>
+                <button class="btn focusable" id="player-btn-retry" onclick="VideoPlayer.stop()" tabindex="0">Back to Channels</button>
+            </div>
+        </div>
+
+        <!-- On-Screen Display (OSD) -->
+        <div id="player-osd">
+            <div class="player-top-bar">
+                <div class="player-title-info">
+                    <span id="player-title">Live Channel</span>
+                    <span id="player-subtitle">PLAYFy TV HD</span>
+                </div>
+                <div class="player-badges">
+                    <span class="card-badge badge-live">LIVE TV</span>
+                </div>
+            </div>
+
+            <!-- Single-line timeline and control bar -->
+            <div class="player-timeline-wrapper" id="player-timeline-wrapper">
+                <button class="player-icon-btn focusable" id="player-btn-back" title="Back" tabindex="0" aria-label="Back">
+                    <svg viewBox="0 0 24 24" class="player-svg-icon"><path fill="currentColor" d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>
+                </button>
+
+                <button class="player-icon-btn focusable" id="player-btn-play" title="Play/Pause" tabindex="0" aria-label="Play or Pause">
+                    <svg viewBox="0 0 24 24" class="player-svg-icon icon-pause" id="player-icon-pause"><path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+                    <svg viewBox="0 0 24 24" class="player-svg-icon icon-play" id="player-icon-play" style="display:none;"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+                </button>
+
+                <button class="player-icon-btn focusable" id="player-btn-vol-down" title="Volume Down" tabindex="0" aria-label="Volume Down">
+                    <svg viewBox="0 0 24 24" class="player-svg-icon"><path fill="currentColor" d="M18.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM5 9v6h4l5 5V4L9 9H5z"/></svg>
+                </button>
+
+                <button class="player-icon-btn focusable" id="player-btn-vol-up" title="Volume Up" tabindex="0" aria-label="Volume Up">
+                    <svg viewBox="0 0 24 24" class="player-svg-icon"><path fill="currentColor" d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+                </button>
+
+                <span class="timeline-time" id="player-time-current">00:00</span>
+                <div class="timeline-track focusable" id="player-timeline-track" tabindex="0" role="slider" aria-label="Playback Timeline">
+                    <div class="timeline-buffered" id="player-timeline-buffered"></div>
+                    <div class="timeline-progress" id="player-timeline-progress"></div>
+                    <div class="timeline-thumb" id="player-timeline-thumb"></div>
+                </div>
+                <span class="timeline-time" id="player-time-total">00:00</span>
+
+                <button class="player-icon-btn focusable" id="player-btn-fullscreen" title="Fullscreen" tabindex="0" aria-label="Fullscreen">
+                    <svg viewBox="0 0 24 24" class="player-svg-icon"><path fill="currentColor" d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
+                </button>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>

@@ -1,0 +1,829 @@
+/**
+ * PLAYFy TV - Video Playback Engine
+ * Supports Samsung Tizen AVPlay (hardware-accelerated) with HTML5 Video / HLS.js fallback.
+ * Includes Volume Control (+ / -) and Fullscreen Management.
+ */
+
+const VideoPlayer = (function () {
+    let isTizen = false;
+    let isPlaying = false;
+    let hlsInstance = null;
+    let videoEl = null;
+    let playerContainer = null;
+    let osdTimer = null;
+    let volumeTimer = null;
+    let currentStream = null;
+    let currentVolume = 1.0; // 0.0 to 1.0
+    let timelineTimer = null;
+    let isSeeking = false;
+    let timelineTrackEl = null;
+    let timelineProgressEl = null;
+    let timelineBufferedEl = null;
+    let timelineThumbEl = null;
+    let timeCurrentEl = null;
+    let timeTotalEl = null;
+    let hasAttemptedProxy = false;
+    let hasAttemptedShakaFallback = false;
+    let originalTargetUrl = "";
+    let currentHeaders = {};
+    let shakaInstance = null;
+
+    /**
+     * Check if running on Samsung Tizen TV
+     */
+    function checkIsTizen() {
+        return typeof window.webapis !== "undefined" && typeof window.webapis.avplay !== "undefined";
+    }
+
+    /**
+     * Initialize Video Player DOM and Listeners
+     */
+    function init() {
+        isTizen = checkIsTizen();
+        videoEl = document.getElementById("tv-video-element");
+        playerContainer = document.getElementById("player-container");
+
+        // Install Shaka Player polyfills for DASH & ClearKey DRM
+        if (typeof shaka !== "undefined") {
+            try {
+                shaka.polyfill.installAll();
+                console.log(`VideoPlayer: Shaka Player polyfills installed. Supported: ${shaka.Player.isBrowserSupported()}`);
+            } catch (e) {
+                console.warn("VideoPlayer: Shaka polyfills init error:", e);
+            }
+        }
+
+        console.log(`VideoPlayer: Initialized. Engine: ${isTizen ? "Samsung AVPlay" : "HTML5 Video (HLS.js / Shaka Player)"}`);
+
+        // Hook into TV media keys
+        window.onTVMediaKey = handleMediaKey;
+
+        // Auto hide OSD on mouse move or key activity
+        playerContainer.addEventListener("mousemove", showOSD);
+
+        // Bind OSD buttons
+        document.getElementById("player-btn-back")?.addEventListener("click", stop);
+        document.getElementById("player-btn-play")?.addEventListener("click", togglePlayPause);
+        document.getElementById("player-btn-vol-down")?.addEventListener("click", () => adjustVolume(-0.1));
+        document.getElementById("player-btn-vol-up")?.addEventListener("click", () => adjustVolume(0.1));
+        document.getElementById("player-btn-fullscreen")?.addEventListener("click", toggleFullscreen);
+
+        // Timeline elements & click/scrub handler
+        timelineTrackEl = document.getElementById("player-timeline-track");
+        timelineProgressEl = document.getElementById("player-timeline-progress");
+        timelineBufferedEl = document.getElementById("player-timeline-buffered");
+        timelineThumbEl = document.getElementById("player-timeline-thumb");
+        timeCurrentEl = document.getElementById("player-time-current");
+        timeTotalEl = document.getElementById("player-time-total");
+
+        if (timelineTrackEl) {
+            timelineTrackEl.addEventListener("click", onTimelineClick);
+        }
+
+        // HTML5 video element timeupdate & progress
+        if (videoEl) {
+            videoEl.addEventListener("timeupdate", updateTimeline);
+            videoEl.addEventListener("progress", updateBuffered);
+            videoEl.addEventListener("durationchange", updateTimeline);
+        }
+    }
+
+    /**
+     * Open and play a stream URL
+     */
+    function playStream(streamInfo) {
+        currentStream = streamInfo;
+        const rawUrl = streamInfo.link || streamInfo.url;
+        const title = streamInfo.title || "Live Stream";
+        const subtitle = streamInfo.channelTitle || "";
+
+        // Parse custom headers (syntax: url|Referer=...|User-Agent=...)
+        const { url, headers } = PlayfyAPI.parseStreamUrl(rawUrl);
+
+        console.log(`VideoPlayer: Playing "${title}" -> ${url}`, headers);
+
+        // Update OSD info
+        document.getElementById("player-title").textContent = title;
+        document.getElementById("player-subtitle").textContent = subtitle;
+        showLoading("Connecting to stream...");
+
+        // Show player container
+        playerContainer.style.display = "block";
+        isPlaying = true;
+
+        // Focus the play/pause button by default
+        const playBtn = document.getElementById("player-btn-play");
+        if (playBtn) SpatialNav.setFocus(playBtn);
+
+        showOSD();
+
+        // Start Tizen AVPlay timeline polling interval if on Tizen
+        if (timelineTimer) clearInterval(timelineTimer);
+        if (isTizen) {
+            timelineTimer = setInterval(updateTimeline, 500);
+        }
+
+        // Detect MPEG-DASH (.mpd or type === "1" or ClearKey DRM api present)
+        const isDash = url.includes(".mpd") || streamInfo.type === "1" || streamInfo.type === 1;
+
+        if (isDash) {
+            console.log(`VideoPlayer: Stream is MPEG-DASH. Engine: Shaka Player (ClearKey DRM)`);
+            if (isTizen) stopAVPlay();
+            playWithShaka(url, headers, streamInfo.api);
+        } else if (isTizen) {
+            playWithAVPlay(url, headers);
+        } else {
+            playWithHLS(url, headers);
+        }
+    }
+
+    /**
+     * Samsung Tizen AVPlay implementation (TV Hardware Acceleration)
+     */
+    function playWithAVPlay(url, headers) {
+        try {
+            stopAVPlay();
+
+            webapis.avplay.open(url);
+            webapis.avplay.setDisplayRect(0, 0, 1920, 1080);
+            webapis.avplay.setDisplayMethod("PLAYER_DISPLAY_MODE_LETTER_BOX");
+
+            // In Tizen AVPlay, custom headers are configured via setStreamingProperty
+            if (headers["User-Agent"]) {
+                webapis.avplay.setStreamingProperty("USER_AGENT", headers["User-Agent"]);
+            }
+            if (headers["Referer"]) {
+                webapis.avplay.setStreamingProperty("CUSTOM_MESSAGE", `Referer=${headers["Referer"]}`);
+            }
+
+            // AVPlay Event Listeners
+            const listener = {
+                onbufferingstart: function () {
+                    showLoading("Buffering...");
+                },
+                onbufferingprogress: function (percent) {
+                    showLoading(`Buffering (${percent}%)...`);
+                },
+                onbufferingcomplete: function () {
+                    hideLoading();
+                },
+                oncurrentplaytime: function (currentTime) {},
+                onevent: function (eventType, eventData) {
+                    console.log("AVPlay event:", eventType, eventData);
+                },
+                onerror: function (errorType) {
+                    console.error("AVPlay error:", errorType);
+                    showError(`Playback error: ${errorType}`);
+                }
+            };
+
+            webapis.avplay.setListener(listener);
+
+            webapis.avplay.prepareAsync(function () {
+                console.log("AVPlay: Prepared successfully. Starting playback...");
+                webapis.avplay.play();
+                hideLoading();
+            }, function (err) {
+                console.error("AVPlay prepareAsync failed:", err);
+                showError("Stream connection failed.");
+            });
+
+        } catch (e) {
+            console.error("AVPlay exception:", e);
+            showError("Unable to initialize AVPlay.");
+        }
+    }
+
+    /**
+     * Stop and close Tizen AVPlay
+     */
+    function stopAVPlay() {
+        if (!isTizen) return;
+        try {
+            const state = webapis.avplay.getState();
+            if (state === "PLAYING" || state === "PAUSED") {
+                webapis.avplay.stop();
+            }
+            webapis.avplay.close();
+        } catch (e) {}
+    }
+
+    /**
+     * Parse ClearKey DRM keys from api string
+     * e.g. "f3df7843080ae743bf865dc5fdf64c68:567c863bc12eb74788ea74888c042e1b"
+     */
+    function parseClearKeys(apiString) {
+        const clearKeys = {};
+        if (!apiString || typeof apiString !== "string") return clearKeys;
+        const pairs = apiString.trim().split(/[,\s]+/);
+        for (const pair of pairs) {
+            const colonIdx = pair.indexOf(':');
+            if (colonIdx !== -1) {
+                const kid = pair.substring(0, colonIdx).trim().replace(/-/g, '').toLowerCase();
+                const key = pair.substring(colonIdx + 1).trim().replace(/-/g, '').toLowerCase();
+                if (kid && key) {
+                    clearKeys[kid] = key;
+                }
+            }
+        }
+        return clearKeys;
+    }
+
+    /**
+     * Stop and cleanup Shaka Player instance
+     */
+    async function stopShaka() {
+        if (shakaInstance) {
+            try {
+                await shakaInstance.destroy();
+            } catch (e) {}
+            shakaInstance = null;
+        }
+    }
+
+    /**
+     * Stop and cleanup HLS.js instance
+     */
+    function stopHLS() {
+        if (hlsInstance) {
+            try {
+                hlsInstance.destroy();
+            } catch (e) {}
+            hlsInstance = null;
+        }
+    }
+
+    /**
+     * MPEG-DASH + ClearKey DRM implementation via Shaka Player
+     */
+    async function playWithShaka(targetUrl, headers, apiString) {
+        stopHLS();
+        await stopShaka();
+
+        if (videoEl) {
+            videoEl.pause();
+            videoEl.removeAttribute("src");
+            videoEl.load();
+            videoEl.volume = currentVolume;
+        }
+
+        if (typeof shaka === "undefined" || !shaka.Player.isBrowserSupported()) {
+            console.error("Shaka Player is not available or browser does not support MSE/EME.");
+            showError("MPEG-DASH stream playback is not supported on this browser.");
+            return;
+        }
+
+        try {
+            showLoading("Connecting to DASH stream...");
+            shakaInstance = new shaka.Player();
+            await shakaInstance.attach(videoEl);
+
+            // Configure ClearKey DRM if keys provided
+            const clearKeys = parseClearKeys(apiString);
+            if (Object.keys(clearKeys).length > 0) {
+                console.log("VideoPlayer: Configuring Shaka ClearKey DRM:", clearKeys);
+                shakaInstance.configure({
+                    drm: {
+                        clearKeys: clearKeys
+                    }
+                });
+            }
+
+            // Stream buffer tuning for live sports DASH
+            shakaInstance.configure({
+                streaming: {
+                    bufferingGoal: 20,
+                    rebufferingGoal: 2,
+                    bufferBehind: 30,
+                    lowLatencyMode: true,
+                    inaccurateManifestTolerance: 2
+                },
+                manifest: {
+                    dash: {
+                        ignoreMinBufferTime: true
+                    }
+                }
+            });
+
+            shakaInstance.addEventListener("error", (event) => {
+                console.error("Shaka Player error event:", event.detail);
+                stopShaka();
+                handleStreamFailure(false);
+            });
+
+            await shakaInstance.load(targetUrl);
+            console.log("VideoPlayer: DASH stream loaded successfully via Shaka Player.");
+            videoEl.play().catch(e => console.warn("Autoplay policy blocked:", e));
+            hideLoading();
+
+        } catch (err) {
+            console.error("VideoPlayer: Shaka load failed:", err);
+            await stopShaka();
+            handleStreamFailure(false);
+        }
+    }
+
+    /**
+     * HTML5 Video + HLS.js implementation (Browser / Testing / Fallback)
+     * Strategy:
+     * 1. Try playing stream URL directly first (no proxy overhead, zero latency, works with CORS-enabled CDN streams).
+     * 2. If direct playback encounters network/CORS/403 error and custom headers (Referer/UA) exist,
+     *    automatically retry through the /proxy/stream endpoint.
+     * 3. If stream fails completely, offer instant "Next Server" switching.
+     */
+    function playWithHLS(targetUrl, headers) {
+        stopShaka();
+        stopHLS();
+
+        if (videoEl) {
+            videoEl.pause();
+            videoEl.removeAttribute("src");
+            videoEl.load();
+        }
+
+        // Apply volume
+        if (videoEl) videoEl.volume = currentVolume;
+
+        originalTargetUrl = targetUrl;
+        currentHeaders = headers || {};
+        hasAttemptedProxy = false;
+        hasAttemptedShakaFallback = false;
+
+        // Try direct playback first
+        loadHlsJs(targetUrl, false);
+    }
+
+    function loadHlsJs(url, isProxy) {
+        if (typeof Hls !== "undefined" && Hls.isSupported()) {
+            hlsInstance = new Hls({
+                maxBufferLength: 30,
+                maxMaxBufferLength: 60,
+                enableWorker: true,
+                manifestLoadingMaxRetry: 1,
+                manifestLoadingRetryDelay: 1000
+            });
+
+            hlsInstance.loadSource(url);
+            hlsInstance.attachMedia(videoEl);
+
+            hlsInstance.on(Hls.Events.MANIFEST_PARSED, function () {
+                videoEl.play().catch(e => console.warn("Autoplay policy blocked:", e));
+                hideLoading();
+            });
+
+            let networkRetryCount = 0;
+            hlsInstance.on(Hls.Events.ERROR, function (event, data) {
+                if (data.fatal) {
+                    switch (data.type) {
+                        case Hls.ErrorTypes.NETWORK_ERROR:
+                            networkRetryCount++;
+                            console.warn(`HLS.js network error (attempt ${networkRetryCount}, isProxy=${isProxy}):`, data.details);
+
+                            // If manifestParsingError occurred, this stream is likely MPEG-DASH (.mpd) or invalid HLS
+                            if (data.details === "manifestParsingError") {
+                                if (typeof shaka !== "undefined" && shaka.Player.isBrowserSupported() && !hasAttemptedShakaFallback) {
+                                    hasAttemptedShakaFallback = true;
+                                    console.log("HLS manifest parsing error: attempting fallback to Shaka Player (DASH)...");
+                                    stopHLS();
+                                    playWithShaka(originalTargetUrl, currentHeaders, currentStream?.api);
+                                    return;
+                                }
+                                stopHLS();
+                                handleStreamFailure(isProxy);
+                                return;
+                            }
+
+                            const ref = currentHeaders["Referer"] || currentHeaders["referer"];
+                            const ua = currentHeaders["User-Agent"] || currentHeaders["user-agent"] || "";
+
+                            // If direct stream failed (likely 403 or CORS blocked due to Referer requirement),
+                            // and custom headers exist, retry through the /proxy/stream reverse proxy
+                            if (!isProxy && !hasAttemptedProxy && (ref || ua)) {
+                                hasAttemptedProxy = true;
+                                console.log("Direct stream failed. Retrying through /proxy/stream...");
+                                showLoading("Retrying via stream proxy...");
+                                stopHLS();
+                                const proxyUrl = `/proxy/stream?url=${encodeURIComponent(originalTargetUrl)}&referer=${encodeURIComponent(ref || "")}&ua=${encodeURIComponent(ua)}`;
+                                loadHlsJs(proxyUrl, true);
+                                return;
+                            }
+
+                            // If proxy itself returned an error (502 Bad Gateway, 404, etc.) or server hung up,
+                            // immediately failover without delaying on dead sockets
+                            const httpCode = data.response?.code;
+                            if (isProxy || httpCode === 502 || httpCode === 504 || httpCode === 404) {
+                                stopHLS();
+                                handleStreamFailure(isProxy);
+                                return;
+                            }
+
+                            if (networkRetryCount <= 1 && data.details !== "manifestLoadError") {
+                                hlsInstance.startLoad();
+                            } else {
+                                stopHLS();
+                                handleStreamFailure(isProxy);
+                            }
+                            break;
+                        case Hls.ErrorTypes.MEDIA_ERROR:
+                            console.error("HLS.js fatal media error, recovering...");
+                            hlsInstance.recoverMediaError();
+                            break;
+                        default:
+                            console.error("HLS.js unrecoverable fatal error:", data);
+                            stopHLS();
+                            handleStreamFailure(isProxy);
+                            break;
+                    }
+                }
+            });
+        } else {
+            // Native video element support
+            videoEl.src = url;
+            videoEl.play().then(() => hideLoading()).catch(() => handleStreamFailure(isProxy));
+        }
+    }
+
+    /**
+     * Volume Adjustment (+ / -)
+     */
+    function adjustVolume(delta) {
+        currentVolume = Math.max(0, Math.min(1.0, currentVolume + delta));
+        currentVolume = Math.round(currentVolume * 10) / 10; // 0.1 steps
+
+        if (videoEl) {
+            videoEl.volume = currentVolume;
+        }
+
+        // Show Volume HUD
+        const hud = document.getElementById("player-volume-hud");
+        const fill = document.getElementById("volume-bar-fill");
+        const text = document.getElementById("volume-text");
+
+        if (hud && fill && text) {
+            const pct = Math.round(currentVolume * 100);
+            fill.style.width = `${pct}%`;
+            text.textContent = `${pct}%`;
+            hud.classList.add("visible");
+
+            clearTimeout(volumeTimer);
+            volumeTimer = setTimeout(() => {
+                hud.classList.remove("visible");
+            }, 2000);
+        }
+
+        showOSD();
+    }
+
+    /**
+     * Fullscreen Toggle
+     */
+    function toggleFullscreen() {
+        if (!document.fullscreenElement) {
+            if (playerContainer.requestFullscreen) {
+                playerContainer.requestFullscreen();
+            } else if (playerContainer.webkitRequestFullscreen) {
+                playerContainer.webkitRequestFullscreen();
+            }
+        } else {
+            if (document.exitFullscreen) {
+                document.exitFullscreen();
+            }
+        }
+        showOSD();
+    }
+
+    /**
+     * Stop playback and close player view
+     */
+    function stop() {
+        console.log("VideoPlayer: Stopping playback...");
+        isPlaying = false;
+        hasAttemptedProxy = false;
+        hasAttemptedShakaFallback = false;
+
+        if (timelineTimer) {
+            clearInterval(timelineTimer);
+            timelineTimer = null;
+        }
+        resetTimelineUI();
+
+        if (isTizen) {
+            stopAVPlay();
+        }
+
+        stopHLS();
+        stopShaka();
+
+        if (videoEl) {
+            videoEl.pause();
+            videoEl.src = "";
+            videoEl.load();
+        }
+
+        playerContainer.style.display = "none";
+        hideLoading();
+        hideError();
+    }
+
+    /**
+     * Toggle Play / Pause
+     */
+    function togglePlayPause() {
+        if (!isPlaying) return;
+
+        if (isTizen && !shakaInstance) {
+            try {
+                const state = webapis.avplay.getState();
+                if (state === "PLAYING") {
+                    webapis.avplay.pause();
+                    updatePlayBtn(false);
+                } else if (state === "PAUSED") {
+                    webapis.avplay.play();
+                    updatePlayBtn(true);
+                }
+            } catch (e) {}
+        } else if (videoEl) {
+            if (videoEl.paused) {
+                videoEl.play();
+                updatePlayBtn(true);
+            } else {
+                videoEl.pause();
+                updatePlayBtn(false);
+            }
+        }
+        showOSD();
+    }
+
+    function updatePlayBtn(isNowPlaying) {
+        const iconPause = document.getElementById("player-icon-pause");
+        const iconPlay = document.getElementById("player-icon-play");
+        if (iconPause && iconPlay) {
+            iconPause.style.display = isNowPlaying ? "block" : "none";
+            iconPlay.style.display = isNowPlaying ? "none" : "block";
+        }
+    }
+
+    /**
+     * TV Media Key handler
+     */
+    function handleMediaKey(keyCode) {
+        if (!isPlaying) return;
+        const K = SpatialNav.KEYS;
+        switch (keyCode) {
+            case K.PLAY:
+            case K.PAUSE:
+            case K.PLAY_PAUSE:
+                togglePlayPause();
+                break;
+            case K.STOP:
+                stop();
+                break;
+            case K.FAST_FORWARD:
+                seek(10);
+                break;
+            case K.REWIND:
+                seek(-10);
+                break;
+            case K.VOL_UP:
+                adjustVolume(0.1);
+                break;
+            case K.VOL_DOWN:
+                adjustVolume(-0.1);
+                break;
+        }
+    }
+
+    function seek(seconds) {
+        if (isTizen && !shakaInstance) {
+            try {
+                const cur = webapis.avplay.getCurrentTime();
+                const dur = webapis.avplay.getDuration();
+                let nextTime = cur + seconds * 1000;
+                if (dur > 0) nextTime = Math.max(0, Math.min(dur, nextTime));
+                webapis.avplay.seekTo(nextTime);
+            } catch (e) {}
+        } else if (videoEl && !isNaN(videoEl.duration) && isFinite(videoEl.duration)) {
+            videoEl.currentTime = Math.max(0, Math.min(videoEl.duration, videoEl.currentTime + seconds));
+        }
+        updateTimeline();
+        showOSD();
+    }
+
+    /**
+     * Format seconds to HH:MM:SS or MM:SS
+     */
+    function formatTime(seconds) {
+        if (!seconds || isNaN(seconds) || seconds < 0 || !isFinite(seconds)) return "00:00";
+        const h = Math.floor(seconds / 3600);
+        const m = Math.floor((seconds % 3600) / 60);
+        const s = Math.floor(seconds % 60);
+        if (h > 0) {
+            return `${h}:${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
+        }
+        return `${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
+    }
+
+    /**
+     * Update playback timeline and track progress
+     */
+    function updateTimeline() {
+        if (!isPlaying || isSeeking) return;
+
+        let currentTime = 0;
+        let duration = 0;
+
+        if (isTizen && !shakaInstance) {
+            try {
+                currentTime = (webapis.avplay.getCurrentTime() || 0) / 1000;
+                duration = (webapis.avplay.getDuration() || 0) / 1000;
+            } catch (e) {}
+        } else if (videoEl) {
+            currentTime = videoEl.currentTime || 0;
+            duration = videoEl.duration || 0;
+        }
+
+        const isLive = !duration || isNaN(duration) || !isFinite(duration) || duration <= 0;
+
+        if (timeCurrentEl) {
+            timeCurrentEl.textContent = formatTime(currentTime);
+        }
+
+        if (timeTotalEl) {
+            timeTotalEl.textContent = isLive ? "LIVE" : formatTime(duration);
+        }
+
+        const pct = isLive ? 100 : Math.min(100, Math.max(0, (currentTime / duration) * 100));
+
+        if (timelineProgressEl) {
+            timelineProgressEl.style.width = `${pct}%`;
+        }
+        if (timelineThumbEl) {
+            timelineThumbEl.style.left = `${pct}%`;
+        }
+
+        if ((!isTizen || shakaInstance) && videoEl) {
+            updateBuffered();
+        }
+    }
+
+    /**
+     * Update buffered range fill on timeline
+     */
+    function updateBuffered() {
+        if (!videoEl || !timelineBufferedEl || !videoEl.duration || !isFinite(videoEl.duration)) return;
+        try {
+            const buffered = videoEl.buffered;
+            if (buffered && buffered.length > 0) {
+                const loadedEnd = buffered.end(buffered.length - 1);
+                const bufPct = Math.min(100, Math.max(0, (loadedEnd / videoEl.duration) * 100));
+                timelineBufferedEl.style.width = `${bufPct}%`;
+            }
+        } catch (e) {}
+    }
+
+    /**
+     * Seek when user clicks on timeline track
+     */
+    function onTimelineClick(e) {
+        if (!timelineTrackEl || !isPlaying) return;
+        const rect = timelineTrackEl.getBoundingClientRect();
+        const clickX = e.clientX - rect.left;
+        const pct = Math.max(0, Math.min(1, clickX / rect.width));
+
+        let duration = 0;
+        if (isTizen) {
+            try {
+                duration = (webapis.avplay.getDuration() || 0) / 1000;
+            } catch (e) {}
+        } else if (videoEl) {
+            duration = videoEl.duration || 0;
+        }
+
+        if (duration > 0 && isFinite(duration)) {
+            const targetTime = duration * pct;
+            if (isTizen) {
+                try {
+                    webapis.avplay.seekTo(targetTime * 1000);
+                } catch (e) {}
+            } else if (videoEl) {
+                videoEl.currentTime = targetTime;
+            }
+            updateTimeline();
+        }
+        showOSD();
+    }
+
+    function resetTimelineUI() {
+        if (timelineProgressEl) timelineProgressEl.style.width = "0%";
+        if (timelineBufferedEl) timelineBufferedEl.style.width = "0%";
+        if (timelineThumbEl) timelineThumbEl.style.left = "0%";
+        if (timeCurrentEl) timeCurrentEl.textContent = "00:00";
+        if (timeTotalEl) timeTotalEl.textContent = "00:00";
+    }
+
+    /**
+     * OSD Management
+     */
+    function showOSD() {
+        const osd = document.getElementById("player-osd");
+        if (!osd) return;
+        osd.classList.add("visible");
+
+        clearTimeout(osdTimer);
+        osdTimer = setTimeout(() => {
+            if (isPlaying && !document.getElementById("player-error").classList.contains("visible")) {
+                osd.classList.remove("visible");
+            }
+        }, 5000);
+    }
+
+    function showLoading(msg) {
+        const spinner = document.getElementById("player-spinner");
+        const statusText = document.getElementById("player-status-text");
+        if (spinner) spinner.style.display = "flex";
+        if (statusText) statusText.textContent = msg || "Loading...";
+    }
+
+    function hideLoading() {
+        const spinner = document.getElementById("player-spinner");
+        if (spinner) spinner.style.display = "none";
+    }
+
+    function handleStreamFailure(isProxy) {
+        hideLoading();
+        const errView = document.getElementById("player-error");
+        const errMsg = document.getElementById("player-error-msg");
+        const nextBtn = document.getElementById("player-btn-next");
+        const retryBtn = document.getElementById("player-btn-retry");
+
+        let msg = isProxy
+            ? "Stream server offline or proxy unavailable. Please choose another stream."
+            : "Stream server offline (404/403 or CORS). Please choose another stream.";
+
+        if (errView) {
+            errView.classList.add("visible");
+            if (errMsg) errMsg.textContent = msg;
+
+            if (currentStream && currentStream.streams && currentStream.streams.length > 1) {
+                const nextIdx = ((currentStream.currentIndex || 0) + 1) % currentStream.streams.length;
+                const nextStream = currentStream.streams[nextIdx];
+                if (nextBtn) {
+                    nextBtn.style.display = "inline-flex";
+                    nextBtn.textContent = `Try Next Server (${nextIdx + 1}/${currentStream.streams.length})`;
+                    nextBtn.onclick = function () {
+                        hideError();
+                        const serverTitle = nextStream.title || `Server ${nextIdx + 1}`;
+                        playStream({
+                            link: nextStream.link || nextStream.url,
+                            title: serverTitle,
+                            channelTitle: currentStream.channelTitle,
+                            api: nextStream.api || "",
+                            type: nextStream.type || "0",
+                            streams: currentStream.streams,
+                            currentIndex: nextIdx
+                        });
+                    };
+                    SpatialNav.setFocus(nextBtn);
+                    return;
+                }
+            } else if (nextBtn) {
+                nextBtn.style.display = "none";
+            }
+
+            if (retryBtn) SpatialNav.setFocus(retryBtn);
+        }
+    }
+
+    function showError(msg) {
+        hideLoading();
+        const errView = document.getElementById("player-error");
+        const errMsg = document.getElementById("player-error-msg");
+        const nextBtn = document.getElementById("player-btn-next");
+        if (nextBtn) nextBtn.style.display = "none";
+        if (errView) {
+            errView.classList.add("visible");
+            if (errMsg) errMsg.textContent = msg;
+            const retryBtn = document.getElementById("player-btn-retry");
+            if (retryBtn) SpatialNav.setFocus(retryBtn);
+        }
+    }
+
+    function hideError() {
+        const errView = document.getElementById("player-error");
+        if (errView) errView.classList.remove("visible");
+        const nextBtn = document.getElementById("player-btn-next");
+        if (nextBtn) nextBtn.style.display = "none";
+    }
+
+    return {
+        init,
+        playStream,
+        stop,
+        togglePlayPause,
+        adjustVolume,
+        toggleFullscreen,
+        seek,
+        showOSD,
+        isPlaybackActive: () => isPlaying
+    };
+})();
