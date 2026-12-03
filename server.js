@@ -4,13 +4,17 @@ const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
 
-const PORT = 8080;
+const PORT = process.env.PORT || 8080;
 const DIR = __dirname;
 
+// Persistent Keep-Alive agents prevent TCP/TLS handshake churn and segment drops
+const httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64 });
+const httpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64 });
+
 const mimeTypes = {
-    '.html': 'text/html',
-    '.css': 'text/css',
-    '.js': 'application/javascript',
+    '.html': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
     '.png': 'image/png',
     '.xml': 'application/xml',
     '.json': 'application/json',
@@ -19,13 +23,46 @@ const mimeTypes = {
     '.ts': 'video/mp2t'
 };
 
+function buildProxyUrl(target, referer, userAgent) {
+    return `/proxy/stream?url=${encodeURIComponent(target)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(userAgent)}`;
+}
+
+function rewriteM3U8(playlistBody, effectiveUrl, referer, userAgent) {
+    return playlistBody.split(/\r?\n/).map(line => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+
+        // Rewrite URI="..." inside #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA, etc.
+        if (trimmed.startsWith('#')) {
+            return line.replace(/URI="([^"]+)"/gi, (match, uri) => {
+                try {
+                    const resolved = new URL(uri, effectiveUrl).toString();
+                    return `URI="${buildProxyUrl(resolved, referer, userAgent)}"`;
+                } catch (e) {
+                    return match;
+                }
+            });
+        }
+
+        try {
+            const fullSegUrl = new URL(trimmed, effectiveUrl).toString();
+            return buildProxyUrl(fullSegUrl, referer, userAgent);
+        } catch (e) {
+            return line;
+        }
+    }).join('\n');
+}
+
 function fetchWithRedirects(targetUrl, headers, maxRedirects = 5) {
     return new Promise((resolve, reject) => {
         if (maxRedirects < 0) return reject(new Error('Too many redirects'));
         try {
             const destUrl = new URL(targetUrl);
-            const client = destUrl.protocol === 'https:' ? https : http;
-            const req = client.get(targetUrl, { headers, timeout: 12000 }, (res) => {
+            const isHttps = destUrl.protocol === 'https:';
+            const client = isHttps ? https : http;
+            const agent = isHttps ? httpsAgent : httpAgent;
+
+            const req = client.get(targetUrl, { headers, agent, timeout: 20000 }, (res) => {
                 if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
                     const redirectUrl = new URL(res.headers.location, targetUrl).toString();
                     res.resume();
@@ -33,7 +70,10 @@ function fetchWithRedirects(targetUrl, headers, maxRedirects = 5) {
                 }
                 resolve({ res, effectiveUrl: targetUrl });
             });
-            req.on('timeout', () => { req.destroy(); reject(new Error('Upstream timeout')); });
+
+            req.on('timeout', () => {
+                req.destroy(new Error('Upstream timeout'));
+            });
             req.on('error', reject);
         } catch (e) {
             reject(e);
@@ -42,7 +82,6 @@ function fetchWithRedirects(targetUrl, headers, maxRedirects = 5) {
 }
 
 const server = http.createServer((req, res) => {
-    // Universal CORS headers
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', '*');
@@ -55,9 +94,14 @@ const server = http.createServer((req, res) => {
 
     const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
 
-    // =========================================================================
-    // 1. STREAMING REVERSE PROXY (For TV Browser / PC Preview Testing)
-    // =========================================================================
+    // Health check endpoint
+    if (parsedUrl.pathname === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok', uptime: process.uptime() }));
+        return;
+    }
+
+    // 1. STREAMING REVERSE PROXY
     if (parsedUrl.pathname === '/proxy/stream') {
         const targetUrl = parsedUrl.searchParams.get('url');
         const referer = parsedUrl.searchParams.get('referer') || '';
@@ -71,52 +115,79 @@ const server = http.createServer((req, res) => {
 
         const proxyHeaders = {
             'User-Agent': userAgent,
-            'Accept': '*/*'
+            'Accept': '*/*',
+            'Accept-Encoding': 'identity',
+            'Connection': 'keep-alive'
         };
         if (referer) {
             proxyHeaders['Referer'] = referer;
             try { proxyHeaders['Origin'] = new URL(referer).origin; } catch (e) {}
         }
 
+        let clientClosed = false;
+        req.on('close', () => { clientClosed = true; });
+
         fetchWithRedirects(targetUrl, proxyHeaders)
             .then(({ res: proxyRes, effectiveUrl }) => {
-                const contentType = proxyRes.headers['content-type'] || 'application/vnd.apple.mpegurl';
-                res.writeHead(proxyRes.statusCode || 200, {
-                    'Content-Type': contentType,
-                    'Access-Control-Allow-Origin': '*'
+                if (clientClosed) {
+                    proxyRes.destroy();
+                    return;
+                }
+
+                req.on('close', () => {
+                    if (!proxyRes.destroyed) proxyRes.destroy();
                 });
 
-                if (contentType.includes('mpegurl') || effectiveUrl.includes('.m3u8') || targetUrl.includes('.m3u8')) {
+                const contentType = proxyRes.headers['content-type'] || 'application/vnd.apple.mpegurl';
+                const isPlaylist = contentType.includes('mpegurl') || effectiveUrl.includes('.m3u8') || targetUrl.includes('.m3u8');
+
+                const responseHeaders = {
+                    'Content-Type': isPlaylist ? 'application/vnd.apple.mpegurl' : contentType,
+                    'Access-Control-Allow-Origin': '*',
+                    'Cache-Control': isPlaylist ? 'no-cache, no-store, must-revalidate' : 'public, max-age=60'
+                };
+                if (!isPlaylist && proxyRes.headers['content-length']) {
+                    responseHeaders['Content-Length'] = proxyRes.headers['content-length'];
+                }
+
+                if (isPlaylist) {
                     let playlistBody = '';
                     proxyRes.setEncoding('utf8');
-                    proxyRes.on('data', chunk => playlistBody += chunk);
+                    proxyRes.on('data', chunk => { playlistBody += chunk; });
                     proxyRes.on('end', () => {
-                        const baseUrl = effectiveUrl.substring(0, effectiveUrl.lastIndexOf('/') + 1);
-                        const lines = playlistBody.split(/\r?\n/);
-                        const rewritten = lines.map(line => {
-                            const trimmed = line.trim();
-                            if (!trimmed || trimmed.startsWith('#')) return line;
-                            const fullSegUrl = trimmed.startsWith('http') ? trimmed : (baseUrl + trimmed);
-                            return `/proxy/stream?url=${encodeURIComponent(fullSegUrl)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(userAgent)}`;
-                        }).join('\n');
-
-                        res.end(rewritten);
+                        if (clientClosed) return;
+                        res.writeHead(proxyRes.statusCode || 200, responseHeaders);
+                        res.end(rewriteM3U8(playlistBody, effectiveUrl, referer, userAgent));
+                    });
+                    proxyRes.on('error', (err) => {
+                        console.error('Proxy Playlist Read Error:', err.message);
+                        if (!res.headersSent) {
+                            res.writeHead(502, { 'Content-Type': 'text/plain' });
+                            res.end('Bad Gateway: ' + err.message);
+                        } else {
+                            res.destroy();
+                        }
                     });
                 } else {
+                    res.writeHead(proxyRes.statusCode || 200, responseHeaders);
                     proxyRes.pipe(res);
+                    proxyRes.on('error', (err) => {
+                        console.error('Proxy Stream Pipe Error:', err.message);
+                        if (!res.destroyed) res.destroy();
+                    });
                 }
             })
             .catch((err) => {
                 console.error('Proxy Error:', err.message);
-                res.writeHead(502, { 'Content-Type': 'text/plain' });
-                res.end('Bad Gateway: ' + err.message);
+                if (!res.headersSent && !clientClosed) {
+                    res.writeHead(502, { 'Content-Type': 'text/plain' });
+                    res.end('Bad Gateway: ' + err.message);
+                }
             });
         return;
     }
 
-    // =========================================================================
-    // 2. STATIC FILES SERVING (Tizen App Web Content)
-    // =========================================================================
+    // 2. STATIC FILES SERVING
     let reqPath = parsedUrl.pathname;
     if (reqPath === '/' || reqPath === '') reqPath = '/index.html';
 
@@ -129,7 +200,6 @@ const server = http.createServer((req, res) => {
 
     fs.stat(safePath, (err, stats) => {
         if (err || !stats.isFile()) {
-            // SPA fallback: return index.html for unrecognized routes
             const indexPath = path.join(DIR, 'index.html');
             fs.readFile(indexPath, (readErr, content) => {
                 if (readErr) {
@@ -137,7 +207,7 @@ const server = http.createServer((req, res) => {
                     res.end('404 Not Found');
                     return;
                 }
-                res.writeHead(200, { 'Content-Type': 'text/html' });
+                res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
                 res.end(content);
             });
             return;
@@ -148,14 +218,19 @@ const server = http.createServer((req, res) => {
 
         res.writeHead(200, { 'Content-Type': contentType });
         const stream = fs.createReadStream(safePath);
+        stream.on('error', () => {
+            if (!res.headersSent) res.writeHead(500);
+            res.end();
+        });
         stream.pipe(res);
     });
 });
 
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
 server.listen(PORT, '0.0.0.0', () => {
     console.log(`=======================================================`);
-    console.log(`  PLAYFy TV - Samsung Tizen & Web Dev Server Running   `);
-    console.log(`  Local URL:   http://localhost:${PORT}                `);
-    console.log(`  Network URL: http://192.168.x.x:${PORT}              `);
+    console.log(`  Red8Foot - Server Running on http://localhost:${PORT} `);
     console.log(`=======================================================`);
 });

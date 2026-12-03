@@ -2,6 +2,38 @@ const https = require('https');
 const http = require('http');
 const { URL } = require('url');
 
+const httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 32 });
+const httpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 32 });
+
+function buildProxyUrl(target, referer, userAgent) {
+    return `/proxy/stream?url=${encodeURIComponent(target)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(userAgent)}`;
+}
+
+function rewriteM3U8(playlistBody, effectiveUrl, referer, userAgent) {
+    return playlistBody.split(/\r?\n/).map(line => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+
+        if (trimmed.startsWith('#')) {
+            return line.replace(/URI="([^"]+)"/gi, (match, uri) => {
+                try {
+                    const resolved = new URL(uri, effectiveUrl).toString();
+                    return `URI="${buildProxyUrl(resolved, referer, userAgent)}"`;
+                } catch (e) {
+                    return match;
+                }
+            });
+        }
+
+        try {
+            const fullSegUrl = new URL(trimmed, effectiveUrl).toString();
+            return buildProxyUrl(fullSegUrl, referer, userAgent);
+        } catch (e) {
+            return line;
+        }
+    }).join('\n');
+}
+
 function fetchWithRedirects(targetUrl, headers, maxRedirects = 5) {
     return new Promise((resolve, reject) => {
         if (maxRedirects < 0) {
@@ -10,9 +42,11 @@ function fetchWithRedirects(targetUrl, headers, maxRedirects = 5) {
 
         try {
             const destUrl = new URL(targetUrl);
-            const client = destUrl.protocol === 'https:' ? https : http;
+            const isHttps = destUrl.protocol === 'https:';
+            const client = isHttps ? https : http;
+            const agent = isHttps ? httpsAgent : httpAgent;
 
-            const req = client.get(targetUrl, { headers, timeout: 12000 }, (res) => {
+            const req = client.get(targetUrl, { headers, agent, timeout: 18000 }, (res) => {
                 if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
                     const redirectUrl = new URL(res.headers.location, targetUrl).toString();
                     res.resume();
@@ -22,20 +56,17 @@ function fetchWithRedirects(targetUrl, headers, maxRedirects = 5) {
             });
 
             req.on('timeout', () => {
-                req.destroy();
-                reject(new Error('Upstream stream connection timed out'));
+                req.destroy(new Error('Upstream stream connection timed out'));
             });
 
-            req.on('error', (err) => {
-                reject(err);
-            });
+            req.on('error', reject);
         } catch (e) {
             reject(e);
         }
     });
 }
 
-exports.handler = async function(event, context) {
+exports.handler = async function(event) {
     const headers = {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, OPTIONS',
@@ -58,7 +89,9 @@ exports.handler = async function(event, context) {
     try {
         const reqHeaders = {
             'User-Agent': userAgent,
-            'Accept': '*/*'
+            'Accept': '*/*',
+            'Accept-Encoding': 'identity',
+            'Connection': 'keep-alive'
         };
         if (referer) {
             reqHeaders['Referer'] = referer;
@@ -75,16 +108,7 @@ exports.handler = async function(event, context) {
             res.on('end', () => {
                 const buffer = Buffer.concat(chunks);
                 if (isPlaylist) {
-                    const playlistBody = buffer.toString('utf8');
-                    const baseUrl = effectiveUrl.substring(0, effectiveUrl.lastIndexOf('/') + 1);
-                    const lines = playlistBody.split(/\r?\n/);
-                    const rewritten = lines.map(line => {
-                        const trimmed = line.trim();
-                        if (!trimmed || trimmed.startsWith('#')) return line;
-                        const fullSegUrl = trimmed.startsWith('http') ? trimmed : (baseUrl + trimmed);
-                        return `/proxy/stream?url=${encodeURIComponent(fullSegUrl)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(userAgent)}`;
-                    }).join('\n');
-
+                    const rewritten = rewriteM3U8(buffer.toString('utf8'), effectiveUrl, referer, userAgent);
                     resolve({
                         statusCode: res.statusCode || 200,
                         headers: { ...headers, 'Content-Type': 'application/vnd.apple.mpegurl' },
@@ -93,7 +117,7 @@ exports.handler = async function(event, context) {
                 } else {
                     resolve({
                         statusCode: res.statusCode || 200,
-                        headers: { ...headers, 'Content-Type': contentType },
+                        headers: { ...headers, 'Content-Type': contentType, 'Cache-Control': 'public, max-age=60' },
                         isBase64Encoded: true,
                         body: buffer.toString('base64')
                     });

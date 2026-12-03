@@ -1,5 +1,5 @@
 /**
- * PLAYFy TV - Spatial Navigation & TV Remote Control Engine
+ * Red8Foot - Spatial Navigation & TV Remote Control Engine
  * Manages D-pad directional navigation, focus states, and Tizen remote keys.
  */
 
@@ -212,7 +212,7 @@ const SpatialNav = (function () {
             }
 
             // If at top-level, confirm exit
-            if (confirm("Exit PLAYFy TV?")) {
+            if (confirm("Exit Red8Foot?")) {
                 if (typeof tizen !== "undefined" && tizen.application) {
                     tizen.application.getCurrentApplication().exit();
                 } else {
@@ -316,6 +316,17 @@ const SpatialNav = (function () {
         if (modalStack.length === 0) return;
         const modalEl = modalStack.pop();
         modalEl.style.display = "none";
+
+        if (typeof VideoPlayer !== "undefined" && !VideoPlayer.isPlaybackActive()) {
+            const pc = document.getElementById("player-container");
+            if (pc) pc.style.display = "none";
+        } else {
+            const chBtn = document.getElementById("player-btn-channels");
+            if (chBtn && chBtn.offsetParent !== null) {
+                setFocus(chBtn);
+                return;
+            }
+        }
         
         // Return focus to first visible element
         const elements = getFocusableElements();

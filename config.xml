@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <widget xmlns="http://www.w3.org/ns/widgets" 
         xmlns:tizen="http://tizen.org/ns/tizen" 
-        id="http://playfytv.vip/app" 
+        id="http://red8foot.vip/app" 
         version="1.6.0" 
         viewmodes="maximized">
     <access origin="*" subdomains="true"/>
-    <tizen:application id="k7p1ayfytv.PlayfyTV" 
-                       package="k7p1ayfytv" 
+    <tizen:application id="r8f00t0000.Red8Foot" 
+                       package="r8f00t0000" 
                        required_version="6.5"/>
     <content src="index.html"/>
     <feature name="http://tizen.org/feature/screen.size.all"/>
     <icon src="icon.png"/>
-    <name>PLAYFy TV</name>
+    <name>Red8Foot</name>
     <tizen:privilege name="http://tizen.org/privilege/internet"/>
     <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
     <tizen:profile name="tv"/>

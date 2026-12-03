@@ -1,5 +1,5 @@
 /**
- * PLAYFy TV - Video Playback Engine
+ * Red8Foot - Video Playback Engine
  * Supports Samsung Tizen AVPlay (hardware-accelerated) with HTML5 Video / HLS.js fallback.
  * Includes Volume Control (+ / -) and Fullscreen Management.
  */
@@ -24,6 +24,14 @@ const VideoPlayer = (function () {
     let timeTotalEl = null;
     let hasAttemptedProxy = false;
     let hasAttemptedShakaFallback = false;
+    let hasEstablishedConnection = false;
+    let reconnectAttempts = 0;
+    const MAX_RECONNECT_ATTEMPTS = 5;
+    let reconnectTimer = null;
+    let stallTimer = null;
+    let lastMediaRecoveryTime = 0;
+    let activePlaybackUrl = "";
+    let activeIsProxy = false;
     let originalTargetUrl = "";
     let currentHeaders = {};
     let shakaInstance = null;
@@ -33,6 +41,7 @@ const VideoPlayer = (function () {
     let channelStripEl = null;
     let channelCountEl = null;
     let isIdleState = false;
+    let intentionalFullscreenExit = false;
 
     /**
      * Check if running on Samsung Tizen TV
@@ -74,11 +83,27 @@ const VideoPlayer = (function () {
         }
 
         // Bind OSD buttons
-        document.getElementById("player-btn-back")?.addEventListener("click", stop);
         document.getElementById("player-btn-play")?.addEventListener("click", togglePlayPause);
-        document.getElementById("player-btn-vol-down")?.addEventListener("click", () => adjustVolume(-0.1));
-        document.getElementById("player-btn-vol-up")?.addEventListener("click", () => adjustVolume(0.1));
-        document.getElementById("player-btn-fullscreen")?.addEventListener("click", toggleFullscreen);
+
+        // If user presses Escape in browser fullscreen, go back to home page
+        const onFullscreenChange = () => {
+            const inFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+            if (!inFs && isPlaying && !intentionalFullscreenExit) {
+                if (typeof window.goBackToHome === "function") {
+                    window.goBackToHome();
+                } else {
+                    stop();
+                }
+            }
+            if (!inFs) intentionalFullscreenExit = false;
+        };
+        document.addEventListener("fullscreenchange", onFullscreenChange);
+        document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+        document.getElementById("player-btn-channels")?.addEventListener("click", () => {
+            if (typeof window.openCurrentStreamChannels === "function") {
+                window.openCurrentStreamChannels(currentStream);
+            }
+        });
 
         // Top Horizontal Channel Carousel elements & listeners
         channelStripEl = document.getElementById("player-channels-strip");
@@ -115,11 +140,14 @@ const VideoPlayer = (function () {
             timelineTrackEl.addEventListener("click", onTimelineClick);
         }
 
-        // HTML5 video element timeupdate & progress
+        // HTML5 video element timeupdate, progress, and connection stability watchers
         if (videoEl) {
             videoEl.addEventListener("timeupdate", updateTimeline);
             videoEl.addEventListener("progress", updateBuffered);
             videoEl.addEventListener("durationchange", updateTimeline);
+            videoEl.addEventListener("playing", onVideoPlaying);
+            videoEl.addEventListener("waiting", onVideoStalled);
+            videoEl.addEventListener("stalled", onVideoStalled);
         }
     }
 
@@ -128,6 +156,10 @@ const VideoPlayer = (function () {
      */
     function playStream(streamInfo) {
         currentStream = streamInfo;
+        hasEstablishedConnection = false;
+        reconnectAttempts = 0;
+        clearStabilityTimers();
+        setConnectionStatus("connecting");
         const rawUrl = streamInfo.link || streamInfo.url;
         const title = streamInfo.title || "Live Stream";
         const subtitle = streamInfo.channelTitle || "";
@@ -140,6 +172,10 @@ const VideoPlayer = (function () {
         // Update OSD info
         document.getElementById("player-title").textContent = title;
         document.getElementById("player-subtitle").textContent = subtitle;
+        const channelsBtn = document.getElementById("player-btn-channels");
+        if (channelsBtn) {
+            channelsBtn.style.display = (streamInfo.streams && streamInfo.streams.length > 0) ? "inline-flex" : "none";
+        }
         showLoading("Connecting to stream...");
 
         // Auto highlight current channel in top channel strip if present
@@ -159,9 +195,10 @@ const VideoPlayer = (function () {
             }
         }
 
-        // Show player container
+        // Show player container & enter fullscreen
         playerContainer.style.display = "block";
         isPlaying = true;
+        enterFullscreen();
 
         // Focus the play/pause button by default
         const playBtn = document.getElementById("player-btn-play");
@@ -224,6 +261,9 @@ const VideoPlayer = (function () {
                     showLoading(`Buffering (${percent}%)...`);
                 },
                 onbufferingcomplete: function () {
+                    hasEstablishedConnection = true;
+                    reconnectAttempts = 0;
+                    setConnectionStatus("stable");
                     hideLoading();
                 },
                 oncurrentplaytime: function (currentTime) {},
@@ -232,6 +272,17 @@ const VideoPlayer = (function () {
                 },
                 onerror: function (errorType) {
                     console.error("AVPlay error:", errorType);
+                    if (hasEstablishedConnection && reconnectAttempts < 3 && isPlaying) {
+                        reconnectAttempts++;
+                        setConnectionStatus("reconnecting");
+                        showLoading(`Reconnecting (${reconnectAttempts}/3)...`);
+                        clearTimeout(reconnectTimer);
+                        reconnectTimer = setTimeout(() => {
+                            if (isPlaying) playWithAVPlay(url, headers);
+                        }, 1500 * reconnectAttempts);
+                        return;
+                    }
+                    setConnectionStatus("offline");
                     showError(`Playback error: ${errorType}`);
                 }
             };
@@ -240,10 +291,14 @@ const VideoPlayer = (function () {
 
             webapis.avplay.prepareAsync(function () {
                 console.log("AVPlay: Prepared successfully. Starting playback...");
+                hasEstablishedConnection = true;
+                reconnectAttempts = 0;
+                setConnectionStatus("stable");
                 webapis.avplay.play();
                 hideLoading();
             }, function (err) {
                 console.error("AVPlay prepareAsync failed:", err);
+                setConnectionStatus("offline");
                 showError("Stream connection failed.");
             });
 
@@ -348,16 +403,30 @@ const VideoPlayer = (function () {
                 });
             }
 
-            // Stream buffer tuning for live sports DASH
+            // Stream buffer & retry tuning for live sports DASH
             shakaInstance.configure({
                 streaming: {
                     bufferingGoal: 20,
                     rebufferingGoal: 2,
                     bufferBehind: 30,
-                    lowLatencyMode: true,
-                    inaccurateManifestTolerance: 2
+                    lowLatencyMode: false,
+                    inaccurateManifestTolerance: 2,
+                    retryParameters: {
+                        maxAttempts: 5,
+                        baseDelay: 1000,
+                        backoffFactor: 2,
+                        fuzzFactor: 0.5,
+                        timeout: 20000
+                    }
                 },
                 manifest: {
+                    retryParameters: {
+                        maxAttempts: 4,
+                        baseDelay: 1000,
+                        backoffFactor: 2,
+                        fuzzFactor: 0.5,
+                        timeout: 15000
+                    },
                     dash: {
                         ignoreMinBufferTime: true
                     }
@@ -365,13 +434,36 @@ const VideoPlayer = (function () {
             });
 
             shakaInstance.addEventListener("error", (event) => {
-                console.error("Shaka Player error event:", event.detail);
+                const errDetail = event.detail || {};
+                console.error("Shaka Player error event:", errDetail);
+                // Only treat CRITICAL errors (severity === 2) as fatal
+                const isCritical = typeof shaka !== "undefined" && shaka.util && shaka.util.Error
+                    ? errDetail.severity === shaka.util.Error.Severity.CRITICAL
+                    : errDetail.severity === 2;
+                if (!isCritical) return;
+
+                if (hasEstablishedConnection && reconnectAttempts < 3 && isPlaying) {
+                    reconnectAttempts++;
+                    setConnectionStatus("reconnecting");
+                    showLoading(`Reconnecting DASH stream (${reconnectAttempts}/3)...`);
+                    stopShaka();
+                    clearTimeout(reconnectTimer);
+                    reconnectTimer = setTimeout(() => {
+                        if (isPlaying) playWithShaka(targetUrl, headers, apiString);
+                    }, 1500 * reconnectAttempts);
+                    return;
+                }
+
                 stopShaka();
+                setConnectionStatus("offline");
                 handleStreamFailure(false);
             });
 
             await shakaInstance.load(targetUrl);
             console.log("VideoPlayer: DASH stream loaded successfully via Shaka Player.");
+            hasEstablishedConnection = true;
+            reconnectAttempts = 0;
+            setConnectionStatus("stable");
             videoEl.play().catch(e => console.warn("Autoplay policy blocked:", e));
             hideLoading();
 
@@ -412,93 +504,191 @@ const VideoPlayer = (function () {
         loadHlsJs(targetUrl, false);
     }
 
+    function clearStabilityTimers() {
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        if (stallTimer) {
+            clearTimeout(stallTimer);
+            stallTimer = null;
+        }
+    }
+
+    function setConnectionStatus(state) {
+        const badge = document.getElementById("player-conn-badge");
+        if (!badge) return;
+        badge.className = `card-badge badge-conn badge-conn-${state}`;
+        if (state === "stable") badge.textContent = "● STABLE";
+        else if (state === "reconnecting") badge.textContent = "↻ RECONNECTING";
+        else if (state === "offline") badge.textContent = "✕ OFFLINE";
+        else badge.textContent = "◌ CONNECTING";
+    }
+
+    function onVideoPlaying() {
+        if (!isPlaying) return;
+        hasEstablishedConnection = true;
+        reconnectAttempts = 0;
+        clearStabilityTimers();
+        setConnectionStatus("stable");
+        hideLoading();
+    }
+
+    function onVideoStalled() {
+        if (!isPlaying || !videoEl || videoEl.paused || !hasEstablishedConnection) return;
+        if (stallTimer) return;
+        stallTimer = setTimeout(() => {
+            stallTimer = null;
+            if (!isPlaying || !videoEl || videoEl.paused) return;
+            if (hlsInstance && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+                reconnectAttempts++;
+                console.warn(`VideoPlayer: Stream stalled, attempting recovery (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`);
+                setConnectionStatus("reconnecting");
+                showLoading(`Buffering / Reconnecting (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`);
+                try {
+                    hlsInstance.startLoad();
+                } catch (e) {
+                    loadHlsJs(activePlaybackUrl, activeIsProxy);
+                }
+            }
+        }, 12000);
+    }
+
     function loadHlsJs(url, isProxy) {
+        activePlaybackUrl = url;
+        activeIsProxy = isProxy;
+
         if (typeof Hls !== "undefined" && Hls.isSupported()) {
             hlsInstance = new Hls({
                 maxBufferLength: 30,
                 maxMaxBufferLength: 60,
+                backBufferLength: 30,
                 enableWorker: true,
-                manifestLoadingMaxRetry: 1,
-                manifestLoadingRetryDelay: 1000
+                lowLatencyMode: false,
+                liveSyncDurationCount: 3,
+                liveMaxLatencyDurationCount: 10,
+                manifestLoadingTimeOut: 15000,
+                manifestLoadingMaxRetry: 4,
+                manifestLoadingRetryDelay: 1000,
+                levelLoadingTimeOut: 15000,
+                levelLoadingMaxRetry: 4,
+                levelLoadingRetryDelay: 1000,
+                fragLoadingTimeOut: 20000,
+                fragLoadingMaxRetry: 6,
+                fragLoadingRetryDelay: 1000
             });
 
             hlsInstance.loadSource(url);
             hlsInstance.attachMedia(videoEl);
 
             hlsInstance.on(Hls.Events.MANIFEST_PARSED, function () {
+                hasEstablishedConnection = true;
+                reconnectAttempts = 0;
+                setConnectionStatus("stable");
                 videoEl.play().catch(e => console.warn("Autoplay policy blocked:", e));
                 hideLoading();
             });
 
-            let networkRetryCount = 0;
+            hlsInstance.on(Hls.Events.FRAG_LOADED, function () {
+                if (reconnectAttempts > 0 || stallTimer) {
+                    reconnectAttempts = 0;
+                    clearStabilityTimers();
+                    setConnectionStatus("stable");
+                    hideLoading();
+                }
+                hasEstablishedConnection = true;
+            });
+
             hlsInstance.on(Hls.Events.ERROR, function (event, data) {
-                if (data.fatal) {
-                    switch (data.type) {
-                        case Hls.ErrorTypes.NETWORK_ERROR:
-                            networkRetryCount++;
-                            console.warn(`HLS.js network error (attempt ${networkRetryCount}, isProxy=${isProxy}):`, data.details);
+                if (!data.fatal) return;
 
-                            // If manifestParsingError occurred, this stream is likely MPEG-DASH (.mpd) or invalid HLS
-                            if (data.details === "manifestParsingError") {
-                                if (typeof shaka !== "undefined" && shaka.Player.isBrowserSupported() && !hasAttemptedShakaFallback) {
-                                    hasAttemptedShakaFallback = true;
-                                    console.log("HLS manifest parsing error: attempting fallback to Shaka Player (DASH)...");
-                                    stopHLS();
-                                    playWithShaka(originalTargetUrl, currentHeaders, currentStream?.api);
-                                    return;
-                                }
+                switch (data.type) {
+                    case Hls.ErrorTypes.NETWORK_ERROR: {
+                        console.warn(`HLS.js network error (established=${hasEstablishedConnection}, attempt=${reconnectAttempts + 1}, isProxy=${isProxy}):`, data.details);
+
+                        // If manifestParsingError occurred, fallback to Shaka Player (DASH)
+                        if (data.details === "manifestParsingError") {
+                            if (typeof shaka !== "undefined" && shaka.Player.isBrowserSupported() && !hasAttemptedShakaFallback) {
+                                hasAttemptedShakaFallback = true;
+                                console.log("HLS manifest parsing error: attempting fallback to Shaka Player (DASH)...");
                                 stopHLS();
-                                handleStreamFailure(isProxy);
+                                playWithShaka(originalTargetUrl, currentHeaders, currentStream?.api);
                                 return;
                             }
-
-                            const ref = currentHeaders["Referer"] || currentHeaders["referer"];
-                            const ua = currentHeaders["User-Agent"] || currentHeaders["user-agent"] || "";
-
-                            // If direct stream failed (likely 403 or CORS blocked due to Referer requirement),
-                            // and custom headers exist, retry through the /proxy/stream reverse proxy
-                            if (!isProxy && !hasAttemptedProxy && (ref || ua)) {
-                                hasAttemptedProxy = true;
-                                console.log("Direct stream failed. Retrying through /proxy/stream...");
-                                showLoading("Retrying via stream proxy...");
-                                stopHLS();
-                                const proxyUrl = `/proxy/stream?url=${encodeURIComponent(originalTargetUrl)}&referer=${encodeURIComponent(ref || "")}&ua=${encodeURIComponent(ua)}`;
-                                loadHlsJs(proxyUrl, true);
-                                return;
-                            }
-
-                            // If proxy itself returned an error (502 Bad Gateway, 404, etc.) or server hung up,
-                            // immediately failover without delaying on dead sockets
-                            const httpCode = data.response?.code;
-                            if (isProxy || httpCode === 502 || httpCode === 504 || httpCode === 404) {
-                                stopHLS();
-                                handleStreamFailure(isProxy);
-                                return;
-                            }
-
-                            if (networkRetryCount <= 1 && data.details !== "manifestLoadError") {
-                                hlsInstance.startLoad();
-                            } else {
-                                stopHLS();
-                                handleStreamFailure(isProxy);
-                            }
-                            break;
-                        case Hls.ErrorTypes.MEDIA_ERROR:
-                            console.error("HLS.js fatal media error, recovering...");
-                            hlsInstance.recoverMediaError();
-                            break;
-                        default:
-                            console.error("HLS.js unrecoverable fatal error:", data);
                             stopHLS();
+                            setConnectionStatus("offline");
                             handleStreamFailure(isProxy);
-                            break;
+                            return;
+                        }
+
+                        const ref = currentHeaders["Referer"] || currentHeaders["referer"];
+                        const ua = currentHeaders["User-Agent"] || currentHeaders["user-agent"] || "";
+
+                        // Initial connection failed (e.g. 403/CORS) -> switch to /proxy/stream
+                        if (!isProxy && !hasAttemptedProxy && !hasEstablishedConnection) {
+                            hasAttemptedProxy = true;
+                            console.log("Direct stream failed. Retrying through /proxy/stream...");
+                            showLoading("Retrying via stream proxy...");
+                            stopHLS();
+                            const proxyUrl = `/proxy/stream?url=${encodeURIComponent(originalTargetUrl)}&referer=${encodeURIComponent(ref || "")}&ua=${encodeURIComponent(ua)}`;
+                            loadHlsJs(proxyUrl, true);
+                            return;
+                        }
+
+                        // Once connection is established, auto-reconnect on transient glitches/timeouts
+                        if (hasEstablishedConnection && reconnectAttempts < MAX_RECONNECT_ATTEMPTS && isPlaying) {
+                            reconnectAttempts++;
+                            const delay = Math.min(6000, 1200 * reconnectAttempts);
+                            setConnectionStatus("reconnecting");
+                            showLoading(`Reconnecting to server (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`);
+                            clearTimeout(reconnectTimer);
+                            reconnectTimer = setTimeout(() => {
+                                if (!isPlaying) return;
+                                if (data.details === "manifestLoadError" || data.details === "levelLoadError" || !hlsInstance) {
+                                    stopHLS();
+                                    loadHlsJs(url, isProxy);
+                                } else {
+                                    hlsInstance.startLoad();
+                                }
+                            }, delay);
+                            return;
+                        }
+
+                        // Initial connection failed with hard HTTP error (502/504/404) or retries exhausted
+                        stopHLS();
+                        setConnectionStatus("offline");
+                        handleStreamFailure(isProxy);
+                        break;
                     }
+                    case Hls.ErrorTypes.MEDIA_ERROR: {
+                        const now = Date.now();
+                        console.error("HLS.js fatal media error, recovering...");
+                        if (now - lastMediaRecoveryTime < 5000) {
+                            hlsInstance.swapAudioCodec();
+                        }
+                        lastMediaRecoveryTime = now;
+                        hlsInstance.recoverMediaError();
+                        break;
+                    }
+                    default:
+                        console.error("HLS.js unrecoverable fatal error:", data);
+                        stopHLS();
+                        setConnectionStatus("offline");
+                        handleStreamFailure(isProxy);
+                        break;
                 }
             });
         } else {
             // Native video element support
             videoEl.src = url;
-            videoEl.play().then(() => hideLoading()).catch(() => handleStreamFailure(isProxy));
+            videoEl.play().then(() => {
+                hasEstablishedConnection = true;
+                setConnectionStatus("stable");
+                hideLoading();
+            }).catch(() => {
+                setConnectionStatus("offline");
+                handleStreamFailure(isProxy);
+            });
         }
     }
 
@@ -534,19 +724,41 @@ const VideoPlayer = (function () {
     }
 
     /**
-     * Fullscreen Toggle
+     * Fullscreen Management
      */
+    function enterFullscreen() {
+        if (isTizen || !playerContainer) return;
+        if (navigator.userActivation && !navigator.userActivation.isActive) return;
+        if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+            try {
+                if (playerContainer.requestFullscreen) {
+                    playerContainer.requestFullscreen().catch(() => {});
+                } else if (playerContainer.webkitRequestFullscreen) {
+                    playerContainer.webkitRequestFullscreen();
+                }
+            } catch (e) {}
+        }
+    }
+
+    function exitFullscreen() {
+        if (isTizen) return;
+        if (document.fullscreenElement || document.webkitFullscreenElement) {
+            intentionalFullscreenExit = true;
+            try {
+                if (document.exitFullscreen) {
+                    document.exitFullscreen().catch(() => {});
+                } else if (document.webkitExitFullscreen) {
+                    document.webkitExitFullscreen();
+                }
+            } catch (e) {}
+        }
+    }
+
     function toggleFullscreen() {
-        if (!document.fullscreenElement) {
-            if (playerContainer.requestFullscreen) {
-                playerContainer.requestFullscreen();
-            } else if (playerContainer.webkitRequestFullscreen) {
-                playerContainer.webkitRequestFullscreen();
-            }
+        if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+            enterFullscreen();
         } else {
-            if (document.exitFullscreen) {
-                document.exitFullscreen();
-            }
+            exitFullscreen();
         }
         showOSD();
     }
@@ -559,6 +771,9 @@ const VideoPlayer = (function () {
         isPlaying = false;
         hasAttemptedProxy = false;
         hasAttemptedShakaFallback = false;
+        hasEstablishedConnection = false;
+        reconnectAttempts = 0;
+        clearStabilityTimers();
 
         if (timelineTimer) {
             clearInterval(timelineTimer);
@@ -588,9 +803,12 @@ const VideoPlayer = (function () {
             playerContainer.classList.remove("idle");
             playerContainer.style.display = "none";
         }
+        exitFullscreen();
         document.body.classList.remove("player-idle");
         hideLoading();
         hideError();
+        const channelsBtn = document.getElementById("player-btn-channels");
+        if (channelsBtn) channelsBtn.style.display = "none";
 
         // Restore Samsung TV screen saver
         if (typeof webapis !== "undefined" && webapis.appcommon && webapis.appcommon.setScreenSaver) {
@@ -1029,6 +1247,8 @@ const VideoPlayer = (function () {
         togglePlayPause,
         adjustVolume,
         toggleFullscreen,
+        enterFullscreen,
+        exitFullscreen,
         seek,
         showOSD,
         setPlaylist,

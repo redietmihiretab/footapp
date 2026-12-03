@@ -17,13 +17,26 @@ const PlayfyAPI = (function () {
         channelStreams: {}
     };
 
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+        if (typeof AbortController === "undefined") {
+            return fetch(url, options);
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            return await fetch(url, { ...options, signal: controller.signal });
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
     /**
      * Generic fetch and decrypt helper
      */
     async function fetchEncrypted(endpoint) {
         const url = endpoint.startsWith("http") ? endpoint : baseUrl + endpoint;
         try {
-            const resp = await fetch(url, {
+            const resp = await fetchWithTimeout(url, {
                 method: "GET",
                 headers: {
                     "Accept": "application/json, text/plain, */*"
@@ -105,7 +118,7 @@ const PlayfyAPI = (function () {
         if (catLink && catLink !== "null" && catLink.startsWith("http")) {
             // Category powered by an external M3U file
             try {
-                const resp = await fetch(catLink);
+                const resp = await fetchWithTimeout(catLink, {}, 12000);
                 const m3uText = await resp.text();
                 const channels = parseM3U(m3uText);
                 cache.categoryChannels[title] = channels;

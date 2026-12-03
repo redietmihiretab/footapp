@@ -1,6 +1,6 @@
 /**
- * PLAYFy TV - Main Application Controller
- * Focused purely on Football: All, Live, Upcoming filters.
+ * Red8Foot - Main Application Controller
+ * Focused on Live & Upcoming Football with League filters.
  */
 
 document.addEventListener("DOMContentLoaded", async function () {
@@ -9,22 +9,34 @@ document.addEventListener("DOMContentLoaded", async function () {
     VideoPlayer.init();
     initClock();
 
-    // 2. Global Back Key Hook
-    window.onTVBack = function () {
+    // 2. Global Back Key & Home Navigation Hook
+    window.goBackToHome = function () {
+        if (SpatialNav.isModalOpen()) {
+            SpatialNav.closeModal();
+        }
         if (VideoPlayer.isPlaybackActive()) {
             VideoPlayer.stop();
-            const activeCard = document.querySelector(".grid-card.last-selected");
-            if (activeCard) {
-                SpatialNav.setFocus(activeCard);
-            } else {
-                const first = document.querySelector(".content-tab.active .focusable");
-                if (first) SpatialNav.setFocus(first);
-            }
+        }
+        const catChannelsView = document.getElementById("category-channels-view");
+        if (catChannelsView && catChannelsView.style.display !== "none") {
+            catChannelsView.style.display = "none";
+            document.getElementById("channels-categories-view").style.display = "block";
+        }
+        switchTab("live");
+        const activeCard = document.querySelector("#tab-live .grid-card.last-selected") || document.querySelector("#tab-live .focusable");
+        if (activeCard) {
+            SpatialNav.setFocus(activeCard);
+        }
+    };
+
+    window.onTVBack = function () {
+        if (SpatialNav.isModalOpen()) {
+            SpatialNav.closeModal();
             return true;
         }
 
-        if (SpatialNav.isModalOpen()) {
-            SpatialNav.closeModal();
+        if (VideoPlayer.isPlaybackActive()) {
+            window.goBackToHome();
             return true;
         }
 
@@ -128,12 +140,6 @@ function switchTab(tabId) {
         case "channels":
             loadChannelsTab();
             break;
-        case "highlights":
-            loadHighlights();
-            break;
-        case "iptv":
-            loadCustomIPTV();
-            break;
         case "settings":
             loadSettings();
             break;
@@ -141,21 +147,11 @@ function switchTab(tabId) {
 }
 
 /**
- * 1. App Configuration & Announcements
+ * 1. App Configuration
  */
 async function loadAppConfig() {
     try {
-        const config = await PlayfyAPI.fetchAppConfig();
-        if (config && config.dataRows) {
-            const msgRow = config.dataRows.find(r => r.name === "message");
-            if (msgRow && msgRow.value) {
-                const bannerEl = document.getElementById("announcement-banner");
-                if (bannerEl) {
-                    bannerEl.textContent = msgRow.value;
-                    bannerEl.style.display = "block";
-                }
-            }
-        }
+        await PlayfyAPI.fetchAppConfig();
     } catch (e) {
         console.warn("Could not load app config:", e);
     }
@@ -187,14 +183,36 @@ function isFootballEvent(item) {
 }
 
 /**
- * 2. Football Events Tab with Filters: All, Live, Upcoming
+ * 2. Football Events Tab with Filters: Live (with League sub-filters) & Upcoming
  */
 let cachedFootballEvents = [];
-let currentFilter = "all"; // "all" | "live" | "upcoming"
+let currentFilter = "live"; // "live" | "upcoming"
+let currentLeagueFilter = "all";
+
+const LEAGUE_FILTERS = [
+    { id: "all", label: "All Leagues", keywords: [] },
+    { id: "premier-league", label: "Premier League", keywords: ["premier league", "epl"] },
+    { id: "laliga", label: "LaLiga", keywords: ["laliga", "la liga"] },
+    { id: "serie-a", label: "Serie A", keywords: ["serie a"] },
+    { id: "champions-league", label: "Champions League", keywords: ["champions league", "ucl"] },
+    { id: "bundesliga", label: "Bundesliga", keywords: ["bundesliga"] },
+    { id: "ligue-1", label: "Ligue 1", keywords: ["ligue 1"] },
+    { id: "europa-league", label: "Europa League", keywords: ["europa league", "uel"] }
+];
+
+function matchesLeagueFilter(ev, leagueId) {
+    if (!leagueId || leagueId === "all") return true;
+    const preset = LEAGUE_FILTERS.find(l => l.id === leagueId);
+    const leagueName = ((ev.eventInfo && ev.eventInfo.eventName) || "").toLowerCase();
+    const title = (ev.title || "").toLowerCase();
+    if (preset) {
+        return preset.keywords.some(kw => leagueName.includes(kw) || title.includes(kw));
+    }
+    return leagueName === leagueId;
+}
 
 async function loadFootballEvents() {
     const grid = document.getElementById("live-events-grid");
-    const pillsContainer = document.getElementById("live-category-pills");
     grid.innerHTML = '<div class="loading-placeholder">Loading Football Matches...</div>';
 
     try {
@@ -215,8 +233,9 @@ async function loadFootballEvents() {
             return aTime - bTime;
         });
 
-        // Render EXACT 3 Filter Pills: All, Live, Upcoming
+        // Render Primary Filter Pills: Live & Upcoming only
         renderFilterPills();
+        renderLeaguePills();
 
         // Apply current filter
         applyEventFilter(currentFilter);
@@ -231,12 +250,10 @@ function renderFilterPills() {
     const pillsContainer = document.getElementById("live-category-pills");
     pillsContainer.innerHTML = "";
 
-    // Count live and upcoming
     const liveCount = cachedFootballEvents.filter(ev => checkIsLive(ev.eventInfo?.startTime, ev.eventInfo?.endTime)).length;
     const upcomingCount = cachedFootballEvents.length - liveCount;
 
     const filters = [
-        { id: "all", label: `All Football (${cachedFootballEvents.length})` },
         { id: "live", label: `● Live (${liveCount})` },
         { id: "upcoming", label: `Upcoming (${upcomingCount})` }
     ];
@@ -251,10 +268,47 @@ function renderFilterPills() {
             currentFilter = f.id;
             document.querySelectorAll(".category-pill").forEach(p => p.classList.remove("active"));
             pill.classList.add("active");
+            renderLeaguePills();
             applyEventFilter(currentFilter);
         });
 
         pillsContainer.appendChild(pill);
+    });
+}
+
+function renderLeaguePills() {
+    const leagueBar = document.getElementById("live-league-pills");
+    if (!leagueBar) return;
+
+    if (currentFilter !== "live") {
+        leagueBar.style.display = "none";
+        leagueBar.innerHTML = "";
+        return;
+    }
+
+    leagueBar.style.display = "flex";
+    leagueBar.innerHTML = "";
+
+    const liveEvents = cachedFootballEvents.filter(ev => checkIsLive(ev.eventInfo?.startTime, ev.eventInfo?.endTime));
+
+    LEAGUE_FILTERS.forEach(lg => {
+        const count = lg.id === "all"
+            ? liveEvents.length
+            : liveEvents.filter(ev => matchesLeagueFilter(ev, lg.id)).length;
+
+        const pill = document.createElement("div");
+        pill.className = `league-pill focusable ${currentLeagueFilter === lg.id ? 'active' : ''}`;
+        pill.textContent = lg.id === "all" ? `All Leagues (${count})` : `${lg.label}${count > 0 ? ` (${count})` : ""}`;
+        pill.setAttribute("tabindex", "0");
+
+        pill.addEventListener("click", () => {
+            currentLeagueFilter = lg.id;
+            leagueBar.querySelectorAll(".league-pill").forEach(p => p.classList.remove("active"));
+            pill.classList.add("active");
+            applyEventFilter(currentFilter);
+        });
+
+        leagueBar.appendChild(pill);
     });
 }
 
@@ -263,10 +317,11 @@ function applyEventFilter(filterType) {
 
     if (filterType === "live") {
         filtered = cachedFootballEvents.filter(ev => checkIsLive(ev.eventInfo?.startTime, ev.eventInfo?.endTime));
-    } else if (filterType === "upcoming") {
-        filtered = cachedFootballEvents.filter(ev => !checkIsLive(ev.eventInfo?.startTime, ev.eventInfo?.endTime));
+        if (currentLeagueFilter !== "all") {
+            filtered = filtered.filter(ev => matchesLeagueFilter(ev, currentLeagueFilter));
+        }
     } else {
-        filtered = cachedFootballEvents;
+        filtered = cachedFootballEvents.filter(ev => !checkIsLive(ev.eventInfo?.startTime, ev.eventInfo?.endTime));
     }
 
     renderEventsGrid(filtered, filterType);
@@ -320,7 +375,7 @@ function renderEventsGrid(events, filterType) {
             document.querySelectorAll(".grid-card").forEach(c => c.classList.remove("last-selected"));
             card.classList.add("last-selected");
             const evIdx = events.indexOf(ev);
-            openStreamModal(ev.id, ev.title, ev.formats, events, evIdx);
+            playMatchDefault(ev.id, ev.title, ev.formats, events, evIdx);
         });
 
         grid.appendChild(card);
@@ -330,40 +385,78 @@ function renderEventsGrid(events, filterType) {
 /**
  * 3. Channels Tab (Categories & Football Channels)
  */
+const CUSTOM_TV_CATEGORIES = [
+    {
+        id: "custom-ethiopian-tv",
+        title: "Ethiopian TV",
+        image: "https://flagcdn.com/w160/et.png",
+        catLink: "https://iptv-org.github.io/iptv/countries/et.m3u"
+    },
+    {
+        id: "custom-mbc-tv",
+        title: "MBC Channels",
+        image: "https://i.imgur.com/CiA3plN.png",
+        customChannels: [
+            { id: "mbc-1", title: "MBC 1", image: "https://i.imgur.com/CiA3plN.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-1/15cf99af5de54063fdabfefe66adc075/index.m3u8" },
+            { id: "mbc-3-usa", title: "MBC 3", image: "https://i.imgur.com/PVt8OPN.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-3-usa/5d58265a862a476dc7f97694addb5ded/index.m3u8" },
+            { id: "mbc-4", title: "MBC 4", image: "https://i.imgur.com/BcXASJp.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-4/24f134f1cd63db9346439e96b86ca6ed/index.m3u8" },
+            { id: "mbc-5", title: "MBC 5", image: "https://i.imgur.com/fRWaDyF.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-5/ee6b000cee0629411b666ab26cb13e9b/index.m3u8" },
+            { id: "mbc-bollywood", title: "MBC Bollywood", image: "https://i.imgur.com/TTAGFHG.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-bollywood/546eb40d7dcf9a209255dd2496903764/index.m3u8" },
+            { id: "mbc-drama", title: "MBC Drama", image: "https://i.imgur.com/g5PWnqp.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-drama/2c28a458e2f3253e678b07ac7d13fe71/index.m3u8" },
+            { id: "mbc-plus-drama", title: "MBC+ Drama", image: "https://i.imgur.com/lxWdjXG.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-plus-drama/e37251ec2aac8f6c98f75cd0fa37cd28/index.m3u8" },
+            { id: "mbc-masr", title: "MBC Masr", image: "https://i.imgur.com/o2elx0u.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-masr/956eac069c78a35d47245db6cdbb1575/index.m3u8" },
+            { id: "mbc-masr-2", title: "MBC Masr 2", image: "https://i.imgur.com/KHo7Gtn.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-masr-2/754931856515075b0aabf0e583495c68/index.m3u8" },
+            { id: "mbc-iraq", title: "MBC Iraq", image: "https://i.imgur.com/D0LxiPE.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-iraq/e38c44b1b43474e1c39cb5b90203691e/index.m3u8" },
+            { id: "mbc-persia", title: "MBC Persia", image: "https://i.imgur.com/4FXiyjn.png", link: "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-persia/818ee8e4b592dc497608f066d825bfb4/index.m3u8" }
+        ]
+    }
+];
+
 async function loadChannelsTab() {
     const catGrid = document.getElementById("categories-grid");
     catGrid.innerHTML = '<div class="loading-placeholder">Loading TV Categories...</div>';
 
+    let categories = [];
     try {
-        const categories = await PlayfyAPI.fetchCategories();
-        catGrid.innerHTML = "";
-
-        // Place Sports & International sports channels first
-        const sortedCategories = categories.sort((a, b) => {
-            if (a.title === "Sports") return -1;
-            if (b.title === "Sports") return 1;
-            return 0;
-        });
-
-        sortedCategories.forEach(cat => {
-            const card = document.createElement("div");
-            card.className = "grid-card category-card focusable";
-            card.setAttribute("tabindex", "0");
-
-            card.innerHTML = `
-                <img class="category-icon" src="${cat.image || 'icon.png'}" onerror="this.src='icon.png'">
-                <div class="category-title">${cat.title}</div>
-            `;
-
-            card.addEventListener("click", async () => {
-                await openCategoryChannels(cat);
-            });
-
-            catGrid.appendChild(card);
-        });
+        categories = await PlayfyAPI.fetchCategories();
     } catch (e) {
-        catGrid.innerHTML = '<div class="error-placeholder">Failed to load categories.</div>';
+        console.warn("Could not fetch remote categories, using local categories:", e);
     }
+
+    catGrid.innerHTML = "";
+
+    // Merge remote categories with Ethiopian TV and MBC Channels
+    const combined = [...(Array.isArray(categories) ? categories : [])];
+    CUSTOM_TV_CATEGORIES.forEach(customCat => {
+        if (!combined.some(c => (c.title || "").toLowerCase() === customCat.title.toLowerCase())) {
+            combined.push(customCat);
+        }
+    });
+
+    // Place Sports first, then Ethiopian TV & MBC Channels, then others
+    const sortedCategories = combined.sort((a, b) => {
+        const order = { "Sports": 0, "Ethiopian TV": 1, "MBC Channels": 2 };
+        const oa = order[a.title] !== undefined ? order[a.title] : 99;
+        const ob = order[b.title] !== undefined ? order[b.title] : 99;
+        return oa - ob;
+    });
+
+    sortedCategories.forEach(cat => {
+        const card = document.createElement("div");
+        card.className = "grid-card category-card focusable";
+        card.setAttribute("tabindex", "0");
+
+        card.innerHTML = `
+            <img class="category-icon" src="${cat.image || 'icon.png'}" onerror="this.src='icon.png'">
+            <div class="category-title">${cat.title}</div>
+        `;
+
+        card.addEventListener("click", async () => {
+            await openCategoryChannels(cat);
+        });
+
+        catGrid.appendChild(card);
+    });
 }
 
 async function openCategoryChannels(category) {
@@ -376,7 +469,9 @@ async function openCategoryChannels(category) {
     grid.innerHTML = '<div class="loading-placeholder">Loading Channels...</div>';
 
     try {
-        const channels = await PlayfyAPI.fetchCategoryChannels(category);
+        const channels = Array.isArray(category.customChannels)
+            ? category.customChannels
+            : await PlayfyAPI.fetchCategoryChannels(category);
         grid.innerHTML = "";
 
         if (!channels || channels.length === 0) {
@@ -405,6 +500,9 @@ async function openCategoryChannels(category) {
 
             card.addEventListener("click", () => {
                 if (ch.link) {
+                    if (typeof VideoPlayer !== "undefined" && VideoPlayer.enterFullscreen) {
+                        VideoPlayer.enterFullscreen();
+                    }
                     VideoPlayer.setPlaylist(filteredChannels, idx, (targetCh) => {
                         playPlaylistItem(targetCh, filteredChannels, filteredChannels.indexOf(targetCh));
                     });
@@ -416,7 +514,7 @@ async function openCategoryChannels(category) {
                         type: ch.type || "0"
                     });
                 } else {
-                    openStreamModal(ch.id, ch.title, ch.formats, filteredChannels, idx);
+                    playMatchDefault(ch.id, ch.title, ch.formats, filteredChannels, idx);
                 }
             });
 
@@ -432,53 +530,7 @@ async function openCategoryChannels(category) {
 }
 
 /**
- * 4. Highlights Tab (Football Only)
- */
-async function loadHighlights() {
-    const grid = document.getElementById("highlights-grid");
-    grid.innerHTML = '<div class="loading-placeholder">Loading Football Highlights...</div>';
-
-    try {
-        const data = await PlayfyAPI.fetchHighlights();
-        const allItems = data.channels || [];
-        
-        // Filter strictly to Football highlights
-        const footballHighlights = allItems.filter(isFootballEvent);
-
-        grid.innerHTML = "";
-
-        if (footballHighlights.length === 0) {
-            grid.innerHTML = '<div class="empty-placeholder">No football highlights found.</div>';
-            return;
-        }
-
-        footballHighlights.forEach((h, idx) => {
-            const card = document.createElement("div");
-            card.className = "grid-card highlight-card focusable";
-            card.setAttribute("tabindex", "0");
-
-            const info = h.eventInfo || {};
-            card.innerHTML = `
-                <img class="highlight-thumb" src="${h.image || 'icon.png'}" onerror="this.src='icon.png'">
-                <div class="highlight-info">
-                    <div class="highlight-title">${h.title}</div>
-                    <div class="highlight-league">${info.eventName || 'Football'}</div>
-                </div>
-            `;
-
-            card.addEventListener("click", () => {
-                openStreamModal(h.id, h.title, h.formats, footballHighlights, idx);
-            });
-
-            grid.appendChild(card);
-        });
-    } catch (e) {
-        grid.innerHTML = '<div class="error-placeholder">Failed to load highlights.</div>';
-    }
-}
-
-/**
- * Helper: Play an item from the horizontal playlist strip
+ * 4. Helper: Play an item from the horizontal playlist strip
  */
 async function playPlaylistItem(item, playlist, index) {
     if (!item) return;
@@ -514,8 +566,115 @@ async function playPlaylistItem(item, playlist, index) {
     }
 }
 
+function cleanServerTitle(title, idx) {
+    if (!title) return `Server ${idx + 1}`;
+    return title.trim().replace(/\s+/g, " ");
+}
+
+function extractQuality(stream, title) {
+    if (stream.quality) return stream.quality.toUpperCase();
+    const text = `${title} ${stream.link || ""}`.toUpperCase();
+    if (text.includes("4K") || text.includes("UHD")) return "4K";
+    if (text.includes("FHD") || text.includes("1080")) return "FHD";
+    if (text.includes("SD") || text.includes("480")) return "SD";
+    return "HD";
+}
+
 /**
- * 5. Stream Selection Modal
+ * 5A. Auto-play top (first) server when opening a match/channel (no modal popup)
+ */
+async function playMatchDefault(channelId, channelTitle, fallbackFormats, parentPlaylist = null, parentIndex = 0) {
+    // Request fullscreen synchronously on user click before async stream fetch
+    if (typeof VideoPlayer !== "undefined" && VideoPlayer.enterFullscreen) {
+        VideoPlayer.enterFullscreen();
+    }
+    try {
+        let streams = await PlayfyAPI.fetchChannelStreams(channelId);
+        if ((!streams || streams.length === 0) && fallbackFormats && fallbackFormats.length > 0) {
+            streams = fallbackFormats.map(f => ({ title: f, link: "" }));
+        }
+        if (!streams || streams.length === 0) {
+            openStreamModal(channelId, channelTitle, fallbackFormats, parentPlaylist, parentIndex);
+            return;
+        }
+
+        if (parentPlaylist && parentPlaylist.length > 0) {
+            VideoPlayer.setPlaylist(parentPlaylist, parentIndex, async (targetItem, targetIdx) => {
+                await playPlaylistItem(targetItem, parentPlaylist, targetIdx);
+            });
+        }
+
+        const topStream = streams[0];
+        const serverLabel = cleanServerTitle(topStream.title, 0);
+        VideoPlayer.playStream({
+            link: topStream.link,
+            title: serverLabel,
+            channelTitle: channelTitle,
+            api: topStream.api || "",
+            type: topStream.type || "0",
+            streams: streams,
+            currentIndex: 0
+        });
+    } catch (e) {
+        openStreamModal(channelId, channelTitle, fallbackFormats, parentPlaylist, parentIndex);
+    }
+}
+
+/**
+ * 5B. Open Channel/Server switcher modal from inside the player ("Channels" button)
+ */
+window.openCurrentStreamChannels = function (currentStream) {
+    if (!currentStream || !currentStream.streams || currentStream.streams.length === 0) return;
+    const modal = document.getElementById("stream-modal");
+    const titleEl = document.getElementById("modal-stream-title");
+    const listEl = document.getElementById("modal-stream-list");
+
+    titleEl.textContent = currentStream.channelTitle || "Switch Channel / Server";
+    listEl.innerHTML = "";
+
+    currentStream.streams.forEach((s, idx) => {
+        const item = document.createElement("div");
+        const isCurrent = idx === (currentStream.currentIndex || 0);
+        item.className = `modal-list-item focusable ${isCurrent ? "active" : ""}`;
+        item.setAttribute("tabindex", "0");
+
+        const serverLabel = cleanServerTitle(s.title, idx);
+        const quality = extractQuality(s, serverLabel);
+
+        item.innerHTML = `
+            <div class="stream-icon-box">
+                <svg viewBox="0 0 24 24" class="stream-play-icon"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+            </div>
+            <div class="stream-info-col">
+                <span class="stream-name">${serverLabel}${isCurrent ? " (Playing)" : ""}</span>
+            </div>
+            <span class="stream-quality">${quality}</span>
+            <span class="stream-arrow">›</span>
+        `;
+
+        item.addEventListener("click", () => {
+            SpatialNav.closeModal();
+            VideoPlayer.playStream({
+                link: s.link,
+                title: serverLabel,
+                channelTitle: currentStream.channelTitle,
+                api: s.api || "",
+                type: s.type || "0",
+                streams: currentStream.streams,
+                currentIndex: idx
+            });
+        });
+
+        listEl.appendChild(item);
+    });
+
+    SpatialNav.openModal(modal);
+    const activeItem = listEl.querySelector(".modal-list-item.active") || listEl.querySelector(".focusable");
+    if (activeItem) SpatialNav.setFocus(activeItem);
+};
+
+/**
+ * 5C. Stream Selection Modal (fallback)
  */
 async function openStreamModal(channelId, channelTitle, fallbackFormats, parentPlaylist = null, parentIndex = 0) {
     const modal = document.getElementById("stream-modal");
@@ -525,6 +684,10 @@ async function openStreamModal(channelId, channelTitle, fallbackFormats, parentP
     titleEl.textContent = channelTitle || "Select Stream";
     listEl.innerHTML = '<div class="loading-placeholder">Fetching stream links...</div>';
 
+    const playerContainer = document.getElementById("player-container");
+    if (playerContainer && playerContainer.style.display === "none") {
+        playerContainer.style.display = "block";
+    }
     SpatialNav.openModal(modal);
 
     try {
@@ -540,25 +703,6 @@ async function openStreamModal(channelId, channelTitle, fallbackFormats, parentP
         if (!streams || streams.length === 0) {
             listEl.innerHTML = '<div class="empty-placeholder">No active stream servers found.</div>';
             return;
-        }
-
-        // Clean stream title helper
-        function cleanServerTitle(title, idx) {
-            if (!title) return `Server ${idx + 1}`;
-            let clean = title.trim();
-            // Remove redundant suffixes or ugly strings
-            clean = clean.replace(/\s+/g, ' ');
-            return clean;
-        }
-
-        // Clean quality tag helper (HD, FHD, 4K, 720p, etc.)
-        function extractQuality(stream, title) {
-            if (stream.quality) return stream.quality.toUpperCase();
-            const text = `${title} ${stream.link || ''}`.toUpperCase();
-            if (text.includes("4K") || text.includes("UHD")) return "4K";
-            if (text.includes("FHD") || text.includes("1080")) return "FHD";
-            if (text.includes("SD") || text.includes("480")) return "SD";
-            return "HD";
         }
 
         streams.forEach((s, idx) => {
@@ -610,95 +754,17 @@ async function openStreamModal(channelId, channelTitle, fallbackFormats, parentP
 }
 
 /**
- * 6. Custom IPTV Tab
- */
-function loadCustomIPTV() {
-    const listEl = document.getElementById("iptv-playlist-channels");
-    const saved = localStorage.getItem("playfy_custom_m3u");
-    if (saved) {
-        try {
-            const channels = PlayfyAPI.parseM3U(saved);
-            renderIPTVChannels(channels);
-        } catch (e) {}
-    } else {
-        listEl.innerHTML = `
-            <div class="iptv-empty-box">
-                <p>Import your own M3U / M3U8 IPTV Playlist to stream live channels on your Samsung TV.</p>
-                <div class="iptv-actions">
-                    <button class="btn focusable" id="btn-load-demo-iptv">Load Public Demo Playlist</button>
-                </div>
-            </div>
-        `;
-        document.getElementById("btn-load-demo-iptv")?.addEventListener("click", () => {
-            loadDemoIPTV();
-        });
-    }
-}
-
-async function loadDemoIPTV() {
-    const demoUrl = "https://raw.githubusercontent.com/omarmourmiydghjd/main/refs/heads/main/banguba.m3u";
-    const listEl = document.getElementById("iptv-playlist-channels");
-    listEl.innerHTML = '<div class="loading-placeholder">Loading demo playlist...</div>';
-
-    try {
-        const resp = await fetch(demoUrl);
-        const text = await resp.text();
-        localStorage.setItem("playfy_custom_m3u", text);
-        const channels = PlayfyAPI.parseM3U(text);
-        renderIPTVChannels(channels);
-    } catch (e) {
-        listEl.innerHTML = '<div class="error-placeholder">Failed to load demo playlist.</div>';
-    }
-}
-
-function renderIPTVChannels(channels) {
-    const listEl = document.getElementById("iptv-playlist-channels");
-    listEl.innerHTML = "";
-
-    channels.forEach((ch, idx) => {
-        const card = document.createElement("div");
-        card.className = "grid-card channel-card focusable";
-        card.setAttribute("tabindex", "0");
-
-        card.innerHTML = `
-            <img class="channel-logo" src="${ch.image || 'icon.png'}" onerror="this.src='icon.png'">
-            <div class="channel-title">${ch.title}</div>
-        `;
-
-        card.addEventListener("click", () => {
-            VideoPlayer.setPlaylist(channels, idx, (targetCh) => {
-                VideoPlayer.playStream({
-                    link: targetCh.link,
-                    title: targetCh.title,
-                    channelTitle: targetCh.group || "IPTV",
-                    api: targetCh.api || "",
-                    type: targetCh.type || "0"
-                });
-            });
-            VideoPlayer.playStream({
-                link: ch.link,
-                title: ch.title,
-                channelTitle: ch.group || "IPTV",
-                api: ch.api || "",
-                type: ch.type || "0"
-            });
-        });
-
-        listEl.appendChild(card);
-    });
-
-    const first = listEl.querySelector(".focusable");
-    if (first) SpatialNav.setFocus(first);
-}
-
-/**
- * 7. Settings Tab
+ * 6. Settings Tab
  */
 function loadSettings() {
-    document.getElementById("setting-clear-cache")?.addEventListener("click", () => {
-        localStorage.clear();
-        alert("Cache and saved data cleared successfully.");
-    });
+    const clearBtn = document.getElementById("setting-clear-cache");
+    if (clearBtn && !clearBtn.dataset.bound) {
+        clearBtn.dataset.bound = "1";
+        clearBtn.addEventListener("click", () => {
+            localStorage.clear();
+            alert("Cache and saved data cleared successfully.");
+        });
+    }
 }
 
 /**
