@@ -42,6 +42,20 @@ const VideoPlayer = (function () {
     let channelCountEl = null;
     let isIdleState = false;
     let intentionalFullscreenExit = false;
+    let playbackSessionId = 0;
+    let stripScrollTimer = null;
+
+    function loadSavedVolume() {
+        try {
+            const saved = localStorage.getItem("red8foot_volume");
+            if (saved !== null) {
+                const parsed = parseFloat(saved);
+                if (!isNaN(parsed) && parsed >= 0 && parsed <= 1) {
+                    currentVolume = parsed;
+                }
+            }
+        } catch (e) {}
+    }
 
     /**
      * Check if running on Samsung Tizen TV
@@ -55,6 +69,7 @@ const VideoPlayer = (function () {
      */
     function init() {
         isTizen = checkIsTizen();
+        loadSavedVolume();
         videoEl = document.getElementById("tv-video-element");
         playerContainer = document.getElementById("player-container");
 
@@ -85,12 +100,12 @@ const VideoPlayer = (function () {
         // Bind OSD buttons
         document.getElementById("player-btn-play")?.addEventListener("click", togglePlayPause);
 
-        // If user presses Escape in browser fullscreen, go back to home page
+        // If user presses Escape in browser fullscreen, return to last page
         const onFullscreenChange = () => {
             const inFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
             if (!inFs && isPlaying && !intentionalFullscreenExit) {
-                if (typeof window.goBackToHome === "function") {
-                    window.goBackToHome();
+                if (typeof window.returnToLastPage === "function") {
+                    window.returnToLastPage();
                 } else {
                     stop();
                 }
@@ -126,6 +141,20 @@ const VideoPlayer = (function () {
                     showOSD();
                 }
             }, { passive: false });
+
+            channelStripEl.addEventListener("click", (e) => {
+                const card = e.target.closest(".player-ch-card");
+                if (!card) return;
+                const idx = parseInt(card.dataset.index, 10);
+                if (!isNaN(idx)) selectChannelByIndex(idx);
+            });
+
+            channelStripEl.addEventListener("focusin", (e) => {
+                const card = e.target.closest(".player-ch-card");
+                if (!card) return;
+                card.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+                showOSD();
+            });
         }
 
         // Timeline elements & click/scrub handler
@@ -155,10 +184,12 @@ const VideoPlayer = (function () {
      * Open and play a stream URL
      */
     function playStream(streamInfo) {
+        const sessionId = ++playbackSessionId;
         currentStream = streamInfo;
         hasEstablishedConnection = false;
         reconnectAttempts = 0;
         clearStabilityTimers();
+        hideError();
         setConnectionStatus("connecting");
         const rawUrl = streamInfo.link || streamInfo.url;
         const title = streamInfo.title || "Live Stream";
@@ -225,7 +256,7 @@ const VideoPlayer = (function () {
         if (isDash) {
             console.log(`VideoPlayer: Stream is MPEG-DASH. Engine: Shaka Player (ClearKey DRM)`);
             if (isTizen) stopAVPlay();
-            playWithShaka(url, headers, streamInfo.api);
+            playWithShaka(url, headers, streamInfo.api, sessionId);
         } else if (isTizen) {
             playWithAVPlay(url, headers);
         } else {
@@ -314,6 +345,9 @@ const VideoPlayer = (function () {
     function stopAVPlay() {
         if (!isTizen) return;
         try {
+            webapis.avplay.setListener(null);
+        } catch (e) {}
+        try {
             const state = webapis.avplay.getState();
             if (state === "PLAYING" || state === "PAUSED") {
                 webapis.avplay.stop();
@@ -370,9 +404,10 @@ const VideoPlayer = (function () {
     /**
      * MPEG-DASH + ClearKey DRM implementation via Shaka Player
      */
-    async function playWithShaka(targetUrl, headers, apiString) {
+    async function playWithShaka(targetUrl, headers, apiString, sessionId = playbackSessionId) {
         stopHLS();
         await stopShaka();
+        if (sessionId !== playbackSessionId || !isPlaying) return;
 
         if (videoEl) {
             videoEl.pause();
@@ -389,26 +424,32 @@ const VideoPlayer = (function () {
 
         try {
             showLoading("Connecting to DASH stream...");
-            shakaInstance = new shaka.Player();
-            await shakaInstance.attach(videoEl);
+            const player = new shaka.Player();
+            shakaInstance = player;
+            await player.attach(videoEl);
+            if (sessionId !== playbackSessionId || !isPlaying) {
+                await player.destroy().catch(() => {});
+                if (shakaInstance === player) shakaInstance = null;
+                return;
+            }
 
             // Configure ClearKey DRM if keys provided
             const clearKeys = parseClearKeys(apiString);
             if (Object.keys(clearKeys).length > 0) {
                 console.log("VideoPlayer: Configuring Shaka ClearKey DRM:", clearKeys);
-                shakaInstance.configure({
+                player.configure({
                     drm: {
                         clearKeys: clearKeys
                     }
                 });
             }
 
-            // Stream buffer & retry tuning for live sports DASH
-            shakaInstance.configure({
+            // Stream buffer & retry tuning for live sports DASH (bounded MSE memory)
+            player.configure({
                 streaming: {
-                    bufferingGoal: 20,
+                    bufferingGoal: 12,
                     rebufferingGoal: 2,
-                    bufferBehind: 30,
+                    bufferBehind: 10,
                     lowLatencyMode: false,
                     inaccurateManifestTolerance: 2,
                     retryParameters: {
@@ -433,7 +474,8 @@ const VideoPlayer = (function () {
                 }
             });
 
-            shakaInstance.addEventListener("error", (event) => {
+            player.addEventListener("error", (event) => {
+                if (sessionId !== playbackSessionId || !isPlaying) return;
                 const errDetail = event.detail || {};
                 console.error("Shaka Player error event:", errDetail);
                 // Only treat CRITICAL errors (severity === 2) as fatal
@@ -449,7 +491,9 @@ const VideoPlayer = (function () {
                     stopShaka();
                     clearTimeout(reconnectTimer);
                     reconnectTimer = setTimeout(() => {
-                        if (isPlaying) playWithShaka(targetUrl, headers, apiString);
+                        if (isPlaying && sessionId === playbackSessionId) {
+                            playWithShaka(targetUrl, headers, apiString, sessionId);
+                        }
                     }, 1500 * reconnectAttempts);
                     return;
                 }
@@ -459,7 +503,12 @@ const VideoPlayer = (function () {
                 handleStreamFailure(false);
             });
 
-            await shakaInstance.load(targetUrl);
+            await player.load(targetUrl);
+            if (sessionId !== playbackSessionId || !isPlaying) {
+                await player.destroy().catch(() => {});
+                if (shakaInstance === player) shakaInstance = null;
+                return;
+            }
             console.log("VideoPlayer: DASH stream loaded successfully via Shaka Player.");
             hasEstablishedConnection = true;
             reconnectAttempts = 0;
@@ -468,6 +517,7 @@ const VideoPlayer = (function () {
             hideLoading();
 
         } catch (err) {
+            if (sessionId !== playbackSessionId || !isPlaying) return;
             console.error("VideoPlayer: Shaka load failed:", err);
             await stopShaka();
             handleStreamFailure(false);
@@ -560,9 +610,10 @@ const VideoPlayer = (function () {
 
         if (typeof Hls !== "undefined" && Hls.isSupported()) {
             hlsInstance = new Hls({
-                maxBufferLength: 30,
-                maxMaxBufferLength: 60,
-                backBufferLength: 30,
+                maxBufferLength: 15,
+                maxMaxBufferLength: 30,
+                maxBufferSize: 20 * 1000 * 1000,
+                backBufferLength: 8,
                 enableWorker: true,
                 lowLatencyMode: false,
                 liveSyncDurationCount: 3,
@@ -702,6 +753,9 @@ const VideoPlayer = (function () {
         if (videoEl) {
             videoEl.volume = currentVolume;
         }
+        try {
+            localStorage.setItem("red8foot_volume", String(currentVolume));
+        } catch (e) {}
 
         // Show Volume HUD
         const hud = document.getElementById("player-volume-hud");
@@ -768,7 +822,9 @@ const VideoPlayer = (function () {
      */
     function stop() {
         console.log("VideoPlayer: Stopping playback...");
+        playbackSessionId++;
         isPlaying = false;
+        currentStream = null;
         hasAttemptedProxy = false;
         hasAttemptedShakaFallback = false;
         hasEstablishedConnection = false;
@@ -783,6 +839,14 @@ const VideoPlayer = (function () {
             clearTimeout(osdTimer);
             osdTimer = null;
         }
+        if (volumeTimer) {
+            clearTimeout(volumeTimer);
+            volumeTimer = null;
+        }
+        if (stripScrollTimer) {
+            clearTimeout(stripScrollTimer);
+            stripScrollTimer = null;
+        }
         resetTimelineUI();
 
         if (isTizen) {
@@ -794,7 +858,7 @@ const VideoPlayer = (function () {
 
         if (videoEl) {
             videoEl.pause();
-            videoEl.src = "";
+            videoEl.removeAttribute("src");
             videoEl.load();
         }
 
@@ -1118,7 +1182,10 @@ const VideoPlayer = (function () {
         const errView = document.getElementById("player-error");
         if (errView) errView.classList.remove("visible");
         const nextBtn = document.getElementById("player-btn-next");
-        if (nextBtn) nextBtn.style.display = "none";
+        if (nextBtn) {
+            nextBtn.style.display = "none";
+            nextBtn.onclick = null;
+        }
     }
 
     /**
@@ -1148,7 +1215,19 @@ const VideoPlayer = (function () {
             channelCountEl.style.display = "inline-block";
         }
 
-        playlistChannels.forEach((ch, idx) => {
+        const MAX_STRIP_ITEMS = 60;
+        const total = playlistChannels.length;
+        let startIdx = 0;
+        let endIdx = total;
+        if (total > MAX_STRIP_ITEMS) {
+            const half = Math.floor(MAX_STRIP_ITEMS / 2);
+            startIdx = Math.max(0, Math.min(total - MAX_STRIP_ITEMS, currentPlaylistIndex - half));
+            endIdx = startIdx + MAX_STRIP_ITEMS;
+        }
+
+        const fragment = document.createDocumentFragment();
+        for (let idx = startIdx; idx < endIdx; idx++) {
+            const ch = playlistChannels[idx];
             const card = document.createElement("div");
             const isActive = idx === currentPlaylistIndex;
             card.className = `player-ch-card focusable ${isActive ? "active" : ""}`;
@@ -1162,7 +1241,7 @@ const VideoPlayer = (function () {
 
             card.innerHTML = `
                 <div class="player-ch-logo-box">
-                    <img class="player-ch-logo" src="${image}" onerror="this.src='icon.png'" alt="${title}">
+                    <img class="player-ch-logo" src="${image}" loading="lazy" decoding="async" onerror="this.src='icon.png'" alt="${title}">
                 </div>
                 <div class="player-ch-info">
                     <span class="player-ch-name">${title}</span>
@@ -1172,20 +1251,14 @@ const VideoPlayer = (function () {
                 </div>
             `;
 
-            card.addEventListener("click", () => {
-                selectChannelByIndex(idx);
-            });
-
-            card.addEventListener("focus", () => {
-                card.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
-                showOSD();
-            });
-
-            channelStripEl.appendChild(card);
-        });
+            fragment.appendChild(card);
+        }
+        channelStripEl.appendChild(fragment);
 
         // Scroll active item into view
-        setTimeout(() => {
+        if (stripScrollTimer) clearTimeout(stripScrollTimer);
+        stripScrollTimer = setTimeout(() => {
+            stripScrollTimer = null;
             updateChannelStripActive();
         }, 120);
     }
@@ -1193,12 +1266,13 @@ const VideoPlayer = (function () {
     function updateChannelStripActive() {
         if (!channelStripEl) return;
         const cards = channelStripEl.querySelectorAll(".player-ch-card");
-        cards.forEach((c, i) => {
-            const isAct = i === currentPlaylistIndex;
+        cards.forEach((c) => {
+            const idx = parseInt(c.dataset.index, 10);
+            const isAct = idx === currentPlaylistIndex;
             c.classList.toggle("active", isAct);
             const sub = c.querySelector(".player-ch-sub");
-            if (sub && playlistChannels[i]) {
-                const ch = playlistChannels[i];
+            if (sub && playlistChannels[idx]) {
+                const ch = playlistChannels[idx];
                 const originalSub = ch.channelTitle || ch.subtitle || (ch.eventInfo?.eventName) || "LIVE";
                 sub.innerHTML = isAct ? '<span class="player-ch-status-dot"></span>PLAYING' : originalSub;
             }

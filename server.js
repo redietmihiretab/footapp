@@ -8,8 +8,10 @@ const PORT = process.env.PORT || 8080;
 const DIR = __dirname;
 
 // Persistent Keep-Alive agents prevent TCP/TLS handshake churn and segment drops
-const httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64 });
-const httpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64 });
+const httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64, maxFreeSockets: 16 });
+const httpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64, maxFreeSockets: 16 });
+const MAX_PLAYLIST_BYTES = 5 * 1024 * 1024; // 5 MB safety cap for M3U8 playlists
+let cachedIndexHtml = null;
 
 const mimeTypes = {
     '.html': 'text/html; charset=utf-8',
@@ -125,7 +127,11 @@ const server = http.createServer((req, res) => {
         }
 
         let clientClosed = false;
-        req.on('close', () => { clientClosed = true; });
+        let activeProxyRes = null;
+        req.on('close', () => {
+            clientClosed = true;
+            if (activeProxyRes && !activeProxyRes.destroyed) activeProxyRes.destroy();
+        });
 
         fetchWithRedirects(targetUrl, proxyHeaders)
             .then(({ res: proxyRes, effectiveUrl }) => {
@@ -133,10 +139,7 @@ const server = http.createServer((req, res) => {
                     proxyRes.destroy();
                     return;
                 }
-
-                req.on('close', () => {
-                    if (!proxyRes.destroyed) proxyRes.destroy();
-                });
+                activeProxyRes = proxyRes;
 
                 const contentType = proxyRes.headers['content-type'] || 'application/vnd.apple.mpegurl';
                 const isPlaylist = contentType.includes('mpegurl') || effectiveUrl.includes('.m3u8') || targetUrl.includes('.m3u8');
@@ -151,11 +154,19 @@ const server = http.createServer((req, res) => {
                 }
 
                 if (isPlaylist) {
-                    let playlistBody = '';
-                    proxyRes.setEncoding('utf8');
-                    proxyRes.on('data', chunk => { playlistBody += chunk; });
+                    let playlistBytes = 0;
+                    const chunks = [];
+                    proxyRes.on('data', chunk => {
+                        playlistBytes += chunk.length;
+                        if (playlistBytes > MAX_PLAYLIST_BYTES) {
+                            proxyRes.destroy(new Error('Playlist exceeds maximum allowed size'));
+                            return;
+                        }
+                        chunks.push(chunk);
+                    });
                     proxyRes.on('end', () => {
                         if (clientClosed) return;
+                        const playlistBody = Buffer.concat(chunks).toString('utf8');
                         res.writeHead(proxyRes.statusCode || 200, responseHeaders);
                         res.end(rewriteM3U8(playlistBody, effectiveUrl, referer, userAgent));
                     });
@@ -171,6 +182,9 @@ const server = http.createServer((req, res) => {
                 } else {
                     res.writeHead(proxyRes.statusCode || 200, responseHeaders);
                     proxyRes.pipe(res);
+                    res.on('close', () => {
+                        if (!proxyRes.destroyed) proxyRes.destroy();
+                    });
                     proxyRes.on('error', (err) => {
                         console.error('Proxy Stream Pipe Error:', err.message);
                         if (!res.destroyed) res.destroy();
@@ -200,6 +214,14 @@ const server = http.createServer((req, res) => {
 
     fs.stat(safePath, (err, stats) => {
         if (err || !stats.isFile()) {
+            if (cachedIndexHtml) {
+                res.writeHead(200, {
+                    'Content-Type': 'text/html; charset=utf-8',
+                    'Cache-Control': 'no-cache'
+                });
+                res.end(cachedIndexHtml);
+                return;
+            }
             const indexPath = path.join(DIR, 'index.html');
             fs.readFile(indexPath, (readErr, content) => {
                 if (readErr) {
@@ -207,7 +229,11 @@ const server = http.createServer((req, res) => {
                     res.end('404 Not Found');
                     return;
                 }
-                res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+                cachedIndexHtml = content;
+                res.writeHead(200, {
+                    'Content-Type': 'text/html; charset=utf-8',
+                    'Cache-Control': 'no-cache'
+                });
                 res.end(content);
             });
             return;
@@ -215,8 +241,22 @@ const server = http.createServer((req, res) => {
 
         const ext = path.extname(safePath).toLowerCase();
         const contentType = mimeTypes[ext] || 'application/octet-stream';
+        const etag = `"${stats.size}-${Math.floor(stats.mtimeMs)}"`;
+        const isHtml = ext === '.html';
+        const cacheControl = isHtml ? 'no-cache' : 'public, max-age=3600';
 
-        res.writeHead(200, { 'Content-Type': contentType });
+        if (req.headers['if-none-match'] === etag) {
+            res.writeHead(304, { 'ETag': etag, 'Cache-Control': cacheControl });
+            res.end();
+            return;
+        }
+
+        res.writeHead(200, {
+            'Content-Type': contentType,
+            'Content-Length': stats.size,
+            'ETag': etag,
+            'Cache-Control': cacheControl
+        });
         const stream = fs.createReadStream(safePath);
         stream.on('error', () => {
             if (!res.headersSent) res.writeHead(500);

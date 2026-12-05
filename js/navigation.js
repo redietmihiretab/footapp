@@ -66,14 +66,23 @@ const SpatialNav = (function () {
      */
     function getFocusableElements() {
         const scope = modalStack.length > 0 
-            ? modalStack[modalStack.length - 1] 
+            ? modalStack[modalStack.length - 1].modalEl 
             : document;
         
-        return Array.from(scope.querySelectorAll(".focusable")).filter(el => {
-            if (el.offsetParent === null) return false;
-            const style = window.getComputedStyle(el);
-            return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
-        });
+        const candidates = scope.querySelectorAll(".focusable");
+        const visible = [];
+        for (let i = 0; i < candidates.length; i++) {
+            const el = candidates[i];
+            if (el.offsetParent === null) continue;
+            if (typeof el.checkVisibility === "function") {
+                if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
+            } else {
+                const style = window.getComputedStyle(el);
+                if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") continue;
+            }
+            visible.push(el);
+        }
+        return visible;
     }
 
     /**
@@ -81,9 +90,12 @@ const SpatialNav = (function () {
      */
     function setFocus(el, scrollToView = true) {
         if (!el) return;
-        if (currentFocus) {
-            currentFocus.classList.remove(FOCUS_CLASS);
-            if (currentFocus.onBlur) currentFocus.onBlur();
+        if (currentFocus && currentFocus !== el) {
+            if (currentFocus.isConnected) {
+                currentFocus.classList.remove(FOCUS_CLASS);
+                if (currentFocus.onBlur) currentFocus.onBlur();
+            }
+            currentFocus = null;
         }
 
         currentFocus = el;
@@ -106,6 +118,9 @@ const SpatialNav = (function () {
      * Find nearest focusable neighbor in the given direction (Euclidean distance)
      */
     function findNearestNeighbor(dir) {
+        if (currentFocus && !currentFocus.isConnected) {
+            currentFocus = null;
+        }
         if (!currentFocus) {
             const elements = getFocusableElements();
             return elements.length > 0 ? elements[0] : null;
@@ -301,7 +316,7 @@ const SpatialNav = (function () {
      * Push modal into navigation stack (focus trapped inside modal)
      */
     function openModal(modalEl, initialFocusSelector = ".focusable") {
-        modalStack.push(modalEl);
+        modalStack.push({ modalEl, prevFocus: currentFocus });
         modalEl.style.display = "flex";
         const initialEl = modalEl.querySelector(initialFocusSelector) || modalEl.querySelector(".focusable");
         if (initialEl) {
@@ -314,7 +329,7 @@ const SpatialNav = (function () {
      */
     function closeModal() {
         if (modalStack.length === 0) return;
-        const modalEl = modalStack.pop();
+        const { modalEl, prevFocus } = modalStack.pop();
         modalEl.style.display = "none";
 
         if (typeof VideoPlayer !== "undefined" && !VideoPlayer.isPlaybackActive()) {
@@ -326,6 +341,11 @@ const SpatialNav = (function () {
                 setFocus(chBtn);
                 return;
             }
+        }
+
+        if (prevFocus && prevFocus.isConnected && prevFocus.offsetParent !== null) {
+            setFocus(prevFocus);
+            return;
         }
         
         // Return focus to first visible element

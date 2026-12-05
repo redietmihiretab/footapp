@@ -2,8 +2,9 @@ const https = require('https');
 const http = require('http');
 const { URL } = require('url');
 
-const httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 32 });
-const httpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 32 });
+const httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 32, maxFreeSockets: 8 });
+const httpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 32, maxFreeSockets: 8 });
+const MAX_RESPONSE_BYTES = 6 * 1024 * 1024; // 6 MB Netlify function payload cap
 
 function buildProxyUrl(target, referer, userAgent) {
     return `/proxy/stream?url=${encodeURIComponent(target)}&referer=${encodeURIComponent(referer)}&ua=${encodeURIComponent(userAgent)}`;
@@ -104,8 +105,26 @@ exports.handler = async function(event) {
 
         return await new Promise((resolve) => {
             const chunks = [];
-            res.on('data', chunk => chunks.push(chunk));
+            let totalBytes = 0;
+            let settled = false;
+            res.on('data', chunk => {
+                if (settled) return;
+                totalBytes += chunk.length;
+                if (totalBytes > MAX_RESPONSE_BYTES) {
+                    settled = true;
+                    res.destroy();
+                    resolve({
+                        statusCode: 502,
+                        headers,
+                        body: 'Upstream response exceeds maximum allowed buffer size'
+                    });
+                    return;
+                }
+                chunks.push(chunk);
+            });
             res.on('end', () => {
+                if (settled) return;
+                settled = true;
                 const buffer = Buffer.concat(chunks);
                 if (isPlaylist) {
                     const rewritten = rewriteM3U8(buffer.toString('utf8'), effectiveUrl, referer, userAgent);
@@ -125,6 +144,8 @@ exports.handler = async function(event) {
             });
 
             res.on('error', (err) => {
+                if (settled) return;
+                settled = true;
                 resolve({
                     statusCode: 502,
                     headers,

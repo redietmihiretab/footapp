@@ -9,25 +9,28 @@ document.addEventListener("DOMContentLoaded", async function () {
     VideoPlayer.init();
     initClock();
 
-    // 2. Global Back Key & Home Navigation Hook
-    window.goBackToHome = function () {
+    // 2. Global Back Key & Last-Page Navigation Hook
+    window.returnToLastPage = function () {
+        playRequestToken++;
         if (SpatialNav.isModalOpen()) {
             SpatialNav.closeModal();
         }
-        if (VideoPlayer.isPlaybackActive()) {
+        const playerContainer = document.getElementById("player-container");
+        if (VideoPlayer.isPlaybackActive() || (playerContainer && playerContainer.style.display !== "none")) {
             VideoPlayer.stop();
         }
-        const catChannelsView = document.getElementById("category-channels-view");
-        if (catChannelsView && catChannelsView.style.display !== "none") {
-            catChannelsView.style.display = "none";
-            document.getElementById("channels-categories-view").style.display = "block";
-        }
-        switchTab("live");
-        const activeCard = document.querySelector("#tab-live .grid-card.last-selected") || document.querySelector("#tab-live .focusable");
-        if (activeCard) {
-            SpatialNav.setFocus(activeCard);
+        const activeTab = document.querySelector(".content-tab.active");
+        if (activeTab) {
+            const catChannelsView = document.getElementById("category-channels-view");
+            const focusScope = (activeTab.id === "tab-channels" && catChannelsView && catChannelsView.style.display !== "none")
+                ? catChannelsView
+                : activeTab;
+            const restoreEl = focusScope.querySelector(".grid-card.last-selected") || focusScope.querySelector(".focusable");
+            if (restoreEl) SpatialNav.setFocus(restoreEl);
         }
     };
+
+    window.goBackToHome = window.returnToLastPage;
 
     window.onTVBack = function () {
         if (SpatialNav.isModalOpen()) {
@@ -35,8 +38,9 @@ document.addEventListener("DOMContentLoaded", async function () {
             return true;
         }
 
-        if (VideoPlayer.isPlaybackActive()) {
-            window.goBackToHome();
+        const playerContainer = document.getElementById("player-container");
+        if (VideoPlayer.isPlaybackActive() || (playerContainer && playerContainer.style.display !== "none")) {
+            window.returnToLastPage();
             return true;
         }
 
@@ -45,8 +49,17 @@ document.addEventListener("DOMContentLoaded", async function () {
         if (catChannelsView && catChannelsView.style.display !== "none") {
             catChannelsView.style.display = "none";
             document.getElementById("channels-categories-view").style.display = "block";
-            const firstCat = document.querySelector("#categories-grid .focusable");
-            if (firstCat) SpatialNav.setFocus(firstCat);
+            const lastCat = document.querySelector("#categories-grid .grid-card.last-selected") || document.querySelector("#categories-grid .focusable");
+            if (lastCat) SpatialNav.setFocus(lastCat);
+            return true;
+        }
+
+        // Return to previous tab in history
+        if (tabHistory.length > 0) {
+            const prevTab = tabHistory.pop();
+            switchTab(prevTab, false);
+            const activeTabBtn = document.querySelector(`.nav-tab[data-tab="${prevTab}"]`);
+            if (activeTabBtn) SpatialNav.setFocus(activeTabBtn);
             return true;
         }
 
@@ -54,13 +67,23 @@ document.addEventListener("DOMContentLoaded", async function () {
         const activeTabBtn = document.querySelector(".nav-tab.active");
         const liveTabBtn = document.getElementById("tab-btn-live");
         if (activeTabBtn && activeTabBtn !== liveTabBtn) {
-            switchTab("live");
+            switchTab("live", false);
             SpatialNav.setFocus(liveTabBtn);
             return true;
         }
 
         return false;
     };
+
+    // Close server/channel drawer when clicking backdrop
+    const streamModal = document.getElementById("stream-modal");
+    if (streamModal) {
+        streamModal.addEventListener("click", (e) => {
+            if (e.target === streamModal && SpatialNav.isModalOpen()) {
+                SpatialNav.closeModal();
+            }
+        });
+    }
 
     // 3. Tab Switching
     const tabButtons = document.querySelectorAll(".nav-tab");
@@ -71,10 +94,16 @@ document.addEventListener("DOMContentLoaded", async function () {
         });
     });
 
-    // 4. Initial Load
+    // 4. Restore Session State & Initial Load
     try {
+        restoreSessionState();
         await loadAppConfig();
-        await loadFootballEvents();
+        const savedTab = getSavedSessionTab();
+        if (savedTab && savedTab !== "live") {
+            switchTab(savedTab);
+        } else {
+            await loadFootballEvents();
+        }
         prefetchSportsChannels();
     } catch (e) {
         console.error("Initial load error:", e);
@@ -124,7 +153,42 @@ function initClock() {
 /**
  * Tab Switcher
  */
-function switchTab(tabId) {
+function getSavedSessionTab() {
+    try {
+        return sessionStorage.getItem("red8foot_tab") || "live";
+    } catch (e) {
+        return "live";
+    }
+}
+
+function saveSessionState() {
+    try {
+        sessionStorage.setItem("red8foot_filter", currentFilter);
+        sessionStorage.setItem("red8foot_league", currentLeagueFilter);
+    } catch (e) {}
+}
+
+function restoreSessionState() {
+    try {
+        const f = sessionStorage.getItem("red8foot_filter");
+        const l = sessionStorage.getItem("red8foot_league");
+        if (f === "live" || f === "upcoming") currentFilter = f;
+        if (l) currentLeagueFilter = l;
+    } catch (e) {}
+}
+
+const tabHistory = [];
+
+function switchTab(tabId, pushHistory = true) {
+    const currentActive = document.querySelector(".nav-tab.active")?.getAttribute("data-tab");
+    if (pushHistory && currentActive && currentActive !== tabId) {
+        tabHistory.push(currentActive);
+        if (tabHistory.length > 5) tabHistory.shift();
+    }
+    try {
+        sessionStorage.setItem("red8foot_tab", tabId);
+    } catch (e) {}
+
     document.querySelectorAll(".nav-tab").forEach(btn => {
         btn.classList.toggle("active", btn.getAttribute("data-tab") === tabId);
     });
@@ -266,6 +330,7 @@ function renderFilterPills() {
 
         pill.addEventListener("click", () => {
             currentFilter = f.id;
+            saveSessionState();
             document.querySelectorAll(".category-pill").forEach(p => p.classList.remove("active"));
             pill.classList.add("active");
             renderLeaguePills();
@@ -303,6 +368,7 @@ function renderLeaguePills() {
 
         pill.addEventListener("click", () => {
             currentLeagueFilter = lg.id;
+            saveSessionState();
             leagueBar.querySelectorAll(".league-pill").forEach(p => p.classList.remove("active"));
             pill.classList.add("active");
             applyEventFilter(currentFilter);
@@ -339,7 +405,8 @@ function renderEventsGrid(events, filterType) {
         return;
     }
 
-    events.forEach(ev => {
+    const fragment = document.createDocumentFragment();
+    events.forEach((ev, evIdx) => {
         const card = document.createElement("div");
         card.className = "grid-card event-card focusable";
         card.setAttribute("tabindex", "0");
@@ -359,12 +426,12 @@ function renderEventsGrid(events, filterType) {
             <div class="event-league">${leagueName}</div>
             <div class="event-teams">
                 <div class="team-block">
-                    <img class="team-flag" src="${flagA}" onerror="this.src='icon.png'">
+                    <img class="team-flag" src="${flagA}" loading="lazy" decoding="async" onerror="this.src='icon.png'">
                     <span class="team-name">${teamA}</span>
                 </div>
                 ${teamB ? `<div class="vs-divider">VS</div>
                 <div class="team-block">
-                    <img class="team-flag" src="${flagB}" onerror="this.src='icon.png'">
+                    <img class="team-flag" src="${flagB}" loading="lazy" decoding="async" onerror="this.src='icon.png'">
                     <span class="team-name">${teamB}</span>
                 </div>` : ''}
             </div>
@@ -374,12 +441,12 @@ function renderEventsGrid(events, filterType) {
         card.addEventListener("click", () => {
             document.querySelectorAll(".grid-card").forEach(c => c.classList.remove("last-selected"));
             card.classList.add("last-selected");
-            const evIdx = events.indexOf(ev);
             playMatchDefault(ev.id, ev.title, ev.formats, events, evIdx);
         });
 
-        grid.appendChild(card);
+        fragment.appendChild(card);
     });
+    grid.appendChild(fragment);
 }
 
 /**
@@ -441,25 +508,33 @@ async function loadChannelsTab() {
         return oa - ob;
     });
 
+    const catFragment = document.createDocumentFragment();
     sortedCategories.forEach(cat => {
         const card = document.createElement("div");
         card.className = "grid-card category-card focusable";
         card.setAttribute("tabindex", "0");
 
         card.innerHTML = `
-            <img class="category-icon" src="${cat.image || 'icon.png'}" onerror="this.src='icon.png'">
+            <img class="category-icon" src="${cat.image || 'icon.png'}" loading="lazy" decoding="async" onerror="this.src='icon.png'">
             <div class="category-title">${cat.title}</div>
         `;
 
         card.addEventListener("click", async () => {
+            catGrid.querySelectorAll(".grid-card").forEach(c => c.classList.remove("last-selected"));
+            card.classList.add("last-selected");
             await openCategoryChannels(cat);
         });
 
-        catGrid.appendChild(card);
+        catFragment.appendChild(card);
     });
+    catGrid.appendChild(catFragment);
 }
 
+let categoryLoadToken = 0;
+let playRequestToken = 0;
+
 async function openCategoryChannels(category) {
+    const reqToken = ++categoryLoadToken;
     document.getElementById("channels-categories-view").style.display = "none";
     const chView = document.getElementById("category-channels-view");
     chView.style.display = "block";
@@ -472,6 +547,7 @@ async function openCategoryChannels(category) {
         const channels = Array.isArray(category.customChannels)
             ? category.customChannels
             : await PlayfyAPI.fetchCategoryChannels(category);
+        if (reqToken !== categoryLoadToken || chView.style.display === "none") return;
         grid.innerHTML = "";
 
         if (!channels || channels.length === 0) {
@@ -488,17 +564,20 @@ async function openCategoryChannels(category) {
             })
             : channels;
 
+        const chFragment = document.createDocumentFragment();
         filteredChannels.forEach((ch, idx) => {
             const card = document.createElement("div");
             card.className = "grid-card channel-card focusable";
             card.setAttribute("tabindex", "0");
 
             card.innerHTML = `
-                <img class="channel-logo" src="${ch.image || 'icon.png'}" onerror="this.src='icon.png'">
+                <img class="channel-logo" src="${ch.image || 'icon.png'}" loading="lazy" decoding="async" onerror="this.src='icon.png'">
                 <div class="channel-title">${ch.title}</div>
             `;
 
             card.addEventListener("click", () => {
+                grid.querySelectorAll(".grid-card").forEach(c => c.classList.remove("last-selected"));
+                card.classList.add("last-selected");
                 if (ch.link) {
                     if (typeof VideoPlayer !== "undefined" && VideoPlayer.enterFullscreen) {
                         VideoPlayer.enterFullscreen();
@@ -518,8 +597,9 @@ async function openCategoryChannels(category) {
                 }
             });
 
-            grid.appendChild(card);
+            chFragment.appendChild(card);
         });
+        grid.appendChild(chFragment);
 
         const firstCh = grid.querySelector(".focusable");
         if (firstCh) SpatialNav.setFocus(firstCh);
@@ -584,12 +664,14 @@ function extractQuality(stream, title) {
  * 5A. Auto-play top (first) server when opening a match/channel (no modal popup)
  */
 async function playMatchDefault(channelId, channelTitle, fallbackFormats, parentPlaylist = null, parentIndex = 0) {
+    const reqToken = ++playRequestToken;
     // Request fullscreen synchronously on user click before async stream fetch
     if (typeof VideoPlayer !== "undefined" && VideoPlayer.enterFullscreen) {
         VideoPlayer.enterFullscreen();
     }
     try {
         let streams = await PlayfyAPI.fetchChannelStreams(channelId);
+        if (reqToken !== playRequestToken) return;
         if ((!streams || streams.length === 0) && fallbackFormats && fallbackFormats.length > 0) {
             streams = fallbackFormats.map(f => ({ title: f, link: "" }));
         }
@@ -760,9 +842,21 @@ function loadSettings() {
     const clearBtn = document.getElementById("setting-clear-cache");
     if (clearBtn && !clearBtn.dataset.bound) {
         clearBtn.dataset.bound = "1";
-        clearBtn.addEventListener("click", () => {
-            localStorage.clear();
-            alert("Cache and saved data cleared successfully.");
+        clearBtn.addEventListener("click", async () => {
+            try { localStorage.clear(); } catch (e) {}
+            try { sessionStorage.clear(); } catch (e) {}
+            if (typeof PlayfyAPI !== "undefined" && PlayfyAPI.clearCache) {
+                PlayfyAPI.clearCache();
+            }
+            cachedFootballEvents = [];
+            cachedSportsChannels = [];
+            if (typeof caches !== "undefined" && caches.keys) {
+                try {
+                    const keys = await caches.keys();
+                    await Promise.all(keys.map(k => caches.delete(k)));
+                } catch (e) {}
+            }
+            alert("Cache, memory, and session data cleared successfully.");
         });
     }
 }
